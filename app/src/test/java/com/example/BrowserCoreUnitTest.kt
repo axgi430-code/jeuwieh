@@ -166,6 +166,13 @@ class BrowserCoreUnitTest {
         assertTrue(deScript.contains("insertAdjacentHTML"))
         assertTrue(deScript.contains("spoofPersisted"))
         assertTrue(deScript.contains("type: connTypeStr"))
+        assertTrue(deScript.contains("attachProtoAndTag"))
+        assertTrue(deScript.contains("isBlockedLocalProbeUrl"))
+        assertTrue(deScript.contains("transferToImageBitmap"))
+        assertTrue(deScript.contains("NetworkInformation"))
+        assertTrue(deScript.contains("BatteryManager"))
+        assertTrue(deScript.contains("MemoryInfo"))
+        assertTrue(deScript.contains("NavigatorUAData"))
 
         val winDesktopScript = PrivacyFingerprintShield.buildDocumentStartScript(
             userAgentString = winUa,
@@ -173,6 +180,18 @@ class BrowserCoreUnitTest {
         )
         assertTrue(!winDesktopScript.contains("type: connTypeStr"))
         assertTrue(!winDesktopScript.contains("ontypechange:"))
+        assertTrue(winDesktopScript.contains("return ${winSpec.screenHeight - 40};"))
+        assertTrue(winDesktopScript.contains("ontouchstart"))
+        assertTrue(winDesktopScript.contains("if (!spoofingMobile && true)"))
+
+        val macUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        val macSpec = PrivacyFingerprintShield.parseUaProfile(macUa, 444L)
+        val macScript = PrivacyFingerprintShield.buildDocumentStartScript(
+            userAgentString = macUa,
+            identitySeed = 444L
+        )
+        assertTrue(macScript.contains("return ${(macSpec.screenHeight - 85).coerceAtLeast(480)};"))
+        assertTrue(macScript.contains("const getEffAvailTop = function() {\n                      return 25;"))
 
         val winWorkerScript = com.example.browser.AdvancedAntiDetectShield.buildWorkerPreambleScript(
             spec = winSpec,
@@ -183,6 +202,10 @@ class BrowserCoreUnitTest {
         )
         assertTrue(winWorkerScript.contains("wEstimateFn"))
         assertTrue(winWorkerScript.contains("persisted"))
+        assertTrue(winWorkerScript.contains("wAttachProtoAndTag"))
+        assertTrue(winWorkerScript.contains("wIsBlockedLocalUrl"))
+        assertTrue(winWorkerScript.contains("transferToImageBitmap"))
+        assertTrue(winWorkerScript.contains("wMarkNative(WrappedC, cname, 0)"))
         assertTrue(!winWorkerScript.contains("ontypechange:"))
 
         val mobWorkerScript = com.example.browser.AdvancedAntiDetectShield.buildWorkerPreambleScript(
@@ -215,6 +238,8 @@ class BrowserCoreUnitTest {
             "DNT" to "1",
             "Sec-GPC" to "1",
             "X-Forwarded-For" to "203.0.113.9",
+            "X-ProxyUser-IP" to "203.0.113.9",
+            "True-Client-IP" to "203.0.113.9",
             "Via" to "1.1 proxy",
             "Device-Memory" to "8",
             "DPR" to "2.75",
@@ -235,6 +260,8 @@ class BrowserCoreUnitTest {
         assertTrue("dnt" !in lowerNames)
         assertTrue("sec-gpc" !in lowerNames)
         assertTrue("x-forwarded-for" !in lowerNames)
+        assertTrue("x-proxyuser-ip" !in lowerNames)
+        assertTrue("true-client-ip" !in lowerNames)
         assertTrue("via" !in lowerNames)
         assertTrue("device-memory" !in lowerNames)
         assertTrue("dpr" !in lowerNames)
@@ -273,6 +300,42 @@ class BrowserCoreUnitTest {
         assertTrue("reporting-endpoints" !in cleanRespLower)
         assertTrue("accept-ch" !in cleanRespLower)
         assertTrue("critical-ch" !in cleanRespLower)
+
+        assertTrue(
+            com.example.browser.LocalHeaderSanitizerProxy.isLocalNetworkProbeBlocked(
+                "127.0.0.1:9222",
+                emptyList(),
+                profile
+            )
+        )
+        assertTrue(
+            com.example.browser.LocalHeaderSanitizerProxy.isLocalNetworkProbeBlocked(
+                "169.254.169.254",
+                emptyList(),
+                profile
+            )
+        )
+        assertTrue(
+            com.example.browser.LocalHeaderSanitizerProxy.isLocalNetworkProbeBlocked(
+                "192.168.1.1",
+                listOf("Origin" to "https://tracker.example.com"),
+                profile
+            )
+        )
+        assertTrue(
+            !com.example.browser.LocalHeaderSanitizerProxy.isLocalNetworkProbeBlocked(
+                "192.168.1.1",
+                emptyList(),
+                profile
+            )
+        )
+        assertTrue(
+            !com.example.browser.LocalHeaderSanitizerProxy.isLocalNetworkProbeBlocked(
+                "example.com",
+                listOf("Origin" to "https://tracker.example.com"),
+                profile
+            )
+        )
     }
 
     @Test

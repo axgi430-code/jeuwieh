@@ -1201,12 +1201,18 @@ class WebViewStore(private val appContext: Context) {
             }
 
             runCatching {
+                val holder = holders[key(browserId, tabId)]
+                val effectiveUa = holder?.lastUserAgent?.takeIf { it.isNotBlank() } ?: userAgent
+                val effectiveAcceptLang = AdvancedAntiDetectShield.buildAcceptLanguageHeader(ipGeoByBrowser[browserId])
                 val request = DownloadManager.Request(Uri.parse(safeUrl)).apply {
                     val fileName = URLUtil.guessFileName(safeUrl, contentDisposition, mimetype)
                     setTitle(fileName)
                     setDescription("Downloading file...")
                     setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                    addRequestHeader("User-Agent", userAgent)
+                    addRequestHeader("User-Agent", effectiveUa)
+                    if (effectiveAcceptLang.isNotBlank()) {
+                        addRequestHeader("Accept-Language", effectiveAcceptLang)
+                    }
                     val cookies = getCookieManagerForBrowser(browserId).getCookie(safeUrl)
                     if (!cookies.isNullOrBlank()) {
                         addRequestHeader("Cookie", cookies)
@@ -1421,6 +1427,10 @@ class WebViewStore(private val appContext: Context) {
             WebViewDatabase.getInstance(appContext).clearHttpAuthUsernamePassword()
         }
 
+        runCatching {
+            android.webkit.GeolocationPermissions.getInstance().clearAll()
+        }
+
         val prevProfileName = bumpProfileEpoch(browserId)
 
         suspendCancellableCoroutine { cont ->
@@ -1453,6 +1463,7 @@ class WebViewStore(private val appContext: Context) {
         runCatching {
             cm.removeAllCookies { cm.flush() }
             (profile?.webStorage ?: WebStorage.getInstance()).deleteAllData()
+            android.webkit.GeolocationPermissions.getInstance().clearAll()
         }
         if (isMultiProfileSupported()) {
             for (ep in 0..currentEpoch) {

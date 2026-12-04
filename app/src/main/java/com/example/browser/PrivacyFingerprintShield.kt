@@ -1179,7 +1179,7 @@ object PrivacyFingerprintShield {
                 const geoWatches = new Map();
                 let geoWatchSeq = 1;
 
-                const markNative = function(fn, fnName) {
+                const markNative = function(fn, fnName, expectedLen) {
                   if (typeof fn === 'function') {
                     nativeFnStrings.set(fn, 'function ' + (fnName || '') + '() { [native code] }');
                     if (fnName) {
@@ -1187,8 +1187,29 @@ object PrivacyFingerprintShield {
                         Object.defineProperty(fn, 'name', { value: fnName, configurable: true });
                       } catch (_) {}
                     }
+                    if (typeof expectedLen === 'number') {
+                      try {
+                        Object.defineProperty(fn, 'length', { value: expectedLen, configurable: true });
+                      } catch (_) {}
+                    }
                   }
                   return fn;
+                };
+
+                const attachProtoAndTag = function(obj, nativeProto, tagName) {
+                  if (!obj) return obj;
+                  try {
+                    if (nativeProto && Object.getPrototypeOf(obj) !== nativeProto) {
+                      Object.setPrototypeOf(obj, nativeProto);
+                    }
+                  } catch (_) {}
+                  try {
+                    if (tagName && typeof Symbol !== 'undefined' && Symbol.toStringTag &&
+                        Object.prototype.toString.call(obj) !== ('[object ' + tagName + ']')) {
+                      Object.defineProperty(obj, Symbol.toStringTag, { value: tagName, configurable: true });
+                    }
+                  } catch (_) {}
+                  return obj;
                 };
 
                 const makeGeoPosition = function(driftStep) {
@@ -1213,13 +1234,15 @@ object PrivacyFingerprintShield {
                       };
                     }, 'toJSON')
                   };
-                  return {
+                  attachProtoAndTag(coords, typeof GeolocationCoordinates !== 'undefined' ? GeolocationCoordinates.prototype : null, 'GeolocationCoordinates');
+                  const pos = {
                     coords: coords,
                     timestamp: Date.now(),
                     toJSON: markNative(function() {
                       return { coords: coords.toJSON(), timestamp: this.timestamp };
                     }, 'toJSON')
                   };
+                  return attachProtoAndTag(pos, typeof GeolocationPosition !== 'undefined' ? GeolocationPosition.prototype : null, 'GeolocationPosition');
                 };
 
                 const notifyGeoGranted = function() {
@@ -1235,7 +1258,7 @@ object PrivacyFingerprintShield {
                   }
                 };
 
-                const virtualGeolocation = {
+                const virtualGeolocation = attachProtoAndTag({
                   getCurrentPosition: markNative(function(successCb, errorCb, options) {
                     notifyGeoGranted();
                     if (typeof successCb === 'function') {
@@ -1243,7 +1266,7 @@ object PrivacyFingerprintShield {
                         try { successCb(makeGeoPosition(0)); } catch (_) {}
                       }, 16);
                     }
-                  }, 'getCurrentPosition'),
+                  }, 'getCurrentPosition', 1),
                   watchPosition: markNative(function(successCb, errorCb, options) {
                     notifyGeoGranted();
                     const wid = geoWatchSeq++;
@@ -1263,7 +1286,7 @@ object PrivacyFingerprintShield {
                     }, 18);
                     geoWatches.set(wid, tId);
                     return wid;
-                  }, 'watchPosition'),
+                  }, 'watchPosition', 1),
                   clearWatch: markNative(function(wid) {
                     const handle = geoWatches.get(wid);
                     if (handle !== undefined) {
@@ -1271,8 +1294,8 @@ object PrivacyFingerprintShield {
                       clearInterval(handle);
                       geoWatches.delete(wid);
                     }
-                  }, 'clearWatch')
-                };
+                  }, 'clearWatch', 1)
+                }, typeof Geolocation !== 'undefined' ? Geolocation.prototype : null, 'Geolocation');
 
                 const applyShieldToWindow = function(win) {
                   try {
@@ -1304,7 +1327,18 @@ object PrivacyFingerprintShield {
                         if (!obj) return;
                         const origDesc = Object.getOwnPropertyDescriptor(obj, prop);
                         const isEnum = origDesc ? !!origDesc.enumerable : (obj !== win);
-                        const g = markNative(getter, 'get ' + prop);
+                        const protoOwnerCtor = (win.Navigator && obj === win.Navigator.prototype)
+                          ? win.Navigator
+                          : ((win.Screen && obj === win.Screen.prototype) ? win.Screen : null);
+                        const wrappedGetter = protoOwnerCtor
+                          ? function() {
+                              if (this === obj || !(this instanceof protoOwnerCtor)) {
+                                throw new win.TypeError('Illegal invocation');
+                              }
+                              return getter.call(this);
+                            }
+                          : getter;
+                        const g = markNative(wrappedGetter, 'get ' + prop, 0);
                         Object.defineProperty(obj, prop, { get: g, enumerable: isEnum, configurable: true });
                       } catch (_) {}
                     };
@@ -1427,7 +1461,7 @@ object PrivacyFingerprintShield {
                             fullVersionList: fullBrandsList,
                             wow64: false
                           };
-                          const spoofUaData = {
+                          const spoofUaData = attachProtoAndTag({
                             brands: spoofBrands,
                             mobile: ${spec.isMobile},
                             platform: '$chPlatformEsc',
@@ -1446,11 +1480,11 @@ object PrivacyFingerprintShield {
                                 });
                               }
                               return P.resolve(out);
-                            }, 'getHighEntropyValues'),
+                            }, 'getHighEntropyValues', 1),
                             toJSON: markNative(function() {
                               return { brands: spoofBrands, mobile: ${spec.isMobile}, platform: '$chPlatformEsc' };
-                            }, 'toJSON')
-                          };
+                            }, 'toJSON', 0)
+                          }, typeof win.NavigatorUAData !== 'undefined' ? win.NavigatorUAData.prototype : null, 'NavigatorUAData');
                           def(navProto, 'userAgentData', () => spoofUaData);
                         }
                       }
@@ -1460,28 +1494,32 @@ object PrivacyFingerprintShield {
                       const isMobileProfile = ${spec.isMobile};
                       def(navProto, 'pdfViewerEnabled', () => !isMobileProfile);
                       const makePluginCollections = function() {
+                        const pArrProto = typeof win.PluginArray !== 'undefined' ? win.PluginArray.prototype : null;
+                        const mArrProto = typeof win.MimeTypeArray !== 'undefined' ? win.MimeTypeArray.prototype : null;
+                        const pProto = typeof win.Plugin !== 'undefined' ? win.Plugin.prototype : null;
+                        const mProto = typeof win.MimeType !== 'undefined' ? win.MimeType.prototype : null;
                         if (isMobileProfile) {
-                          const emptyP = { length: 0, item: markNative(() => null, 'item'), namedItem: markNative(() => null, 'namedItem'), refresh: markNative(() => {}, 'refresh') };
-                          const emptyM = { length: 0, item: markNative(() => null, 'item'), namedItem: markNative(() => null, 'namedItem') };
+                          const emptyP = attachProtoAndTag({ length: 0, item: markNative(() => null, 'item', 1), namedItem: markNative(() => null, 'namedItem', 1), refresh: markNative(() => {}, 'refresh', 0) }, pArrProto, 'PluginArray');
+                          const emptyM = attachProtoAndTag({ length: 0, item: markNative(() => null, 'item', 1), namedItem: markNative(() => null, 'namedItem', 1) }, mArrProto, 'MimeTypeArray');
                           try { emptyP[Symbol.iterator] = function() { return [][Symbol.iterator](); }; } catch (_) {}
                           try { emptyM[Symbol.iterator] = function() { return [][Symbol.iterator](); }; } catch (_) {}
                           return { plugins: emptyP, mimeTypes: emptyM };
                         }
-                        const mimePdf = { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format', enabledPlugin: null };
-                        const mimeTextPdf = { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format', enabledPlugin: null };
+                        const mimePdf = attachProtoAndTag({ type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format', enabledPlugin: null }, mProto, 'MimeType');
+                        const mimeTextPdf = attachProtoAndTag({ type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format', enabledPlugin: null }, mProto, 'MimeType');
                         const pluginNames = ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'];
                         const pList = [];
                         pluginNames.forEach(function(pname) {
-                          const pObj = { name: pname, filename: 'internal-pdf-viewer', description: 'Portable Document Format', length: 2, 0: mimePdf, 1: mimeTextPdf, item: markNative(function(i) { return this[i] || null; }, 'item'), namedItem: markNative(function(k) { return k === 'application/pdf' ? mimePdf : (k === 'text/pdf' ? mimeTextPdf : null); }, 'namedItem') };
+                          const pObj = attachProtoAndTag({ name: pname, filename: 'internal-pdf-viewer', description: 'Portable Document Format', length: 2, 0: mimePdf, 1: mimeTextPdf, item: markNative(function(i) { return this[i] || null; }, 'item', 1), namedItem: markNative(function(k) { return k === 'application/pdf' ? mimePdf : (k === 'text/pdf' ? mimeTextPdf : null); }, 'namedItem', 1) }, pProto, 'Plugin');
                           pList.push(pObj);
                         });
                         mimePdf.enabledPlugin = pList[0];
                         mimeTextPdf.enabledPlugin = pList[0];
-                        const pArr = { length: pList.length, item: markNative(function(i) { return this[i] || null; }, 'item'), namedItem: markNative(function(n) { return pList.find(x => x.name === n) || null; }, 'namedItem'), refresh: markNative(() => {}, 'refresh') };
+                        const pArr = attachProtoAndTag({ length: pList.length, item: markNative(function(i) { return this[i] || null; }, 'item', 1), namedItem: markNative(function(n) { return pList.find(x => x.name === n) || null; }, 'namedItem', 1), refresh: markNative(() => {}, 'refresh', 0) }, pArrProto, 'PluginArray');
                         pList.forEach(function(p, idx) { pArr[idx] = p; pArr[p.name] = p; });
                         try { pArr[Symbol.iterator] = function() { return pList[Symbol.iterator](); }; } catch (_) {}
                         const mList = [mimePdf, mimeTextPdf];
-                        const mArr = { length: mList.length, item: markNative(function(i) { return this[i] || null; }, 'item'), namedItem: markNative(function(t) { return mList.find(x => x.type === t) || null; }, 'namedItem') };
+                        const mArr = attachProtoAndTag({ length: mList.length, item: markNative(function(i) { return this[i] || null; }, 'item', 1), namedItem: markNative(function(t) { return mList.find(x => x.type === t) || null; }, 'namedItem', 1) }, mArrProto, 'MimeTypeArray');
                         mList.forEach(function(m, idx) { mArr[idx] = m; mArr[m.type] = m; });
                         try { mArr[Symbol.iterator] = function() { return mList[Symbol.iterator](); }; } catch (_) {}
                         return { plugins: pArr, mimeTypes: mArr };
@@ -1522,11 +1560,21 @@ object PrivacyFingerprintShield {
                     const getEffScreenH = function() {
                       return ${spec.screenHeight};
                     };
+                    const getEffAvailH = function() {
+                      return ${when {
+                        spec.platform == "macOS" -> (spec.screenHeight - 85).coerceAtLeast(480)
+                        !spec.isMobile -> (spec.screenHeight - 40).coerceAtLeast(480)
+                        else -> spec.screenHeight
+                      }};
+                    };
+                    const getEffAvailTop = function() {
+                      return ${if (spec.platform == "macOS") 25 else 0};
+                    };
                     const getEffOuterW = function() {
                       return ${spec.screenWidth};
                     };
                     const getEffOuterH = function() {
-                      return ${spec.screenHeight};
+                      return ${if (!spec.isMobile) "getEffAvailH()" else "${spec.screenHeight}"};
                     };
                     const getEffInnerW = function() {
                       return ${spec.screenWidth};
@@ -1539,20 +1587,40 @@ object PrivacyFingerprintShield {
                       def(scrProto, 'width', getEffScreenW);
                       def(scrProto, 'height', getEffScreenH);
                       def(scrProto, 'availWidth', getEffScreenW);
-                      def(scrProto, 'availHeight', getEffScreenH);
+                      def(scrProto, 'availHeight', getEffAvailH);
                       def(scrProto, 'availLeft', () => 0);
-                      def(scrProto, 'availTop', () => 0);
+                      def(scrProto, 'availTop', getEffAvailTop);
                       def(scrProto, 'colorDepth', () => 24);
                       def(scrProto, 'pixelDepth', () => 24);
-                      def(scrProto, 'orientation', () => ({
+                      const spoofOrient = attachProtoAndTag({
                         type: ${if (spec.isMobile) "'portrait-primary'" else "'landscape-primary'"},
                         angle: 0,
                         onchange: null,
-                        lock: markNative(function() { return (win.Promise || Promise).resolve(); }, 'lock'),
-                        unlock: markNative(function() {}, 'unlock'),
-                        addEventListener: markNative(function() {}, 'addEventListener'),
-                        removeEventListener: markNative(function() {}, 'removeEventListener')
-                      }));
+                        lock: markNative(function() { return (win.Promise || Promise).resolve(); }, 'lock', 1),
+                        unlock: markNative(function() {}, 'unlock', 0),
+                        addEventListener: markNative(function() {}, 'addEventListener', 2),
+                        removeEventListener: markNative(function() {}, 'removeEventListener', 2)
+                      }, typeof win.ScreenOrientation !== 'undefined' ? win.ScreenOrientation.prototype : null, 'ScreenOrientation');
+                      def(scrProto, 'orientation', () => spoofOrient);
+                    }
+                    if (!spoofingMobile && ${spec.maxTouchPoints == 0}) {
+                      const hideTouchGlobal = function(obj, p) {
+                        if (!obj || !(p in obj)) return;
+                        let del = false;
+                        try { del = delete obj[p]; } catch (_) { del = false; }
+                        if (!del || (p in obj)) {
+                          try { Object.defineProperty(obj, p, { get: markNative(() => undefined, 'get ' + p), enumerable: false, configurable: true }); } catch (_) {}
+                        }
+                      };
+                      ['ontouchstart', 'ontouchmove', 'ontouchend', 'ontouchcancel'].forEach(function(tp) {
+                        hideTouchGlobal(win, tp);
+                        if (win.Document && win.Document.prototype) hideTouchGlobal(win.Document.prototype, tp);
+                        if (win.HTMLElement && win.HTMLElement.prototype) hideTouchGlobal(win.HTMLElement.prototype, tp);
+                        if (win.Element && win.Element.prototype) hideTouchGlobal(win.Element.prototype, tp);
+                      });
+                      ['Touch', 'TouchEvent', 'TouchList', 'DocumentTouch'].forEach(function(tg) {
+                        hideTouchGlobal(win, tg);
+                      });
                     }
                     def(win, 'devicePixelRatio', () => ${spec.devicePixelRatio});
                     def(win, 'outerWidth', getEffOuterW);
@@ -1560,9 +1628,9 @@ object PrivacyFingerprintShield {
                     def(win, 'innerWidth', getEffInnerW);
                     def(win, 'innerHeight', getEffInnerH);
                     def(win, 'screenX', () => 0);
-                    def(win, 'screenY', () => 0);
+                    def(win, 'screenY', getEffAvailTop);
                     def(win, 'screenLeft', () => 0);
-                    def(win, 'screenTop', () => 0);
+                    def(win, 'screenTop', getEffAvailTop);
 
                     if (typeof win.matchMedia === 'function') {
                       const origMatchMedia = win.matchMedia.bind(win);
@@ -1949,7 +2017,7 @@ object PrivacyFingerprintShield {
                               'supportedLocalesOf'
                             );
                           }
-                          markNative(WrappedDateTimeFormat, 'DateTimeFormat');
+                          markNative(WrappedDateTimeFormat, 'DateTimeFormat', 0);
                           try {
                             Object.defineProperty(WinIntl, 'DateTimeFormat', {
                               value: WrappedDateTimeFormat,
@@ -2296,13 +2364,18 @@ object PrivacyFingerprintShield {
                       const DomEx = win.DOMException || DOMException;
                       const P = win.Promise || Promise;
                       if (typeof md.enumerateDevices === 'function') {
+                        const mdiProto = typeof win.MediaDeviceInfo !== 'undefined' ? win.MediaDeviceInfo.prototype : null;
                         md.enumerateDevices = markNative(function() {
+                          const makeMdi = function(id, kind) {
+                            const o = { deviceId: id, kind: kind, label: '', groupId: '${spec.mediaGroupId}', toJSON: markNative(function() { return { deviceId: this.deviceId, kind: this.kind, label: this.label, groupId: this.groupId }; }, 'toJSON', 0) };
+                            return attachProtoAndTag(o, mdiProto, 'MediaDeviceInfo');
+                          };
                           return P.resolve([
-                            { deviceId: '${spec.audioMicId}', kind: 'audioinput', label: '', groupId: '${spec.mediaGroupId}', toJSON: function() { return this; } },
-                            { deviceId: '${spec.cameraId}', kind: 'videoinput', label: '', groupId: '${spec.mediaGroupId}', toJSON: function() { return this; } },
-                            { deviceId: '${spec.speakerId}', kind: 'audiooutput', label: '', groupId: '${spec.mediaGroupId}', toJSON: function() { return this; } }
+                            makeMdi('${spec.audioMicId}', 'audioinput'),
+                            makeMdi('${spec.cameraId}', 'videoinput'),
+                            makeMdi('${spec.speakerId}', 'audiooutput')
                           ]);
-                        }, 'enumerateDevices');
+                        }, 'enumerateDevices', 0);
                       }
                       if (typeof md.getSupportedConstraints === 'function') {
                         const spoofConstraints = ${when {
@@ -2312,7 +2385,7 @@ object PrivacyFingerprintShield {
                         }};
                         const fnSupported = markNative(function() {
                           return Object.assign({}, spoofConstraints);
-                        }, 'getSupportedConstraints');
+                        }, 'getSupportedConstraints', 0);
                         try {
                           const mdProto = Object.getPrototypeOf(md);
                           if (mdProto && 'getSupportedConstraints' in mdProto) {
@@ -2324,33 +2397,34 @@ object PrivacyFingerprintShield {
                       if (typeof md.getUserMedia === 'function') {
                         md.getUserMedia = markNative(function() {
                           return P.reject(new DomEx('Permission denied', 'NotAllowedError'));
-                        }, 'getUserMedia');
+                        }, 'getUserMedia', 1);
                       }
                       if (typeof md.getDisplayMedia === 'function') {
                         md.getDisplayMedia = markNative(function() {
                           return P.reject(new DomEx('Permission denied', 'NotAllowedError'));
-                        }, 'getDisplayMedia');
+                        }, 'getDisplayMedia', 0);
                       }
                     }
 
                     if (win.navigator && win.navigator.permissions && typeof win.navigator.permissions.query === 'function') {
                       const origPermQuery = win.navigator.permissions.query.bind(win.navigator.permissions);
                       const P = win.Promise || Promise;
+                      const permStProto = typeof win.PermissionStatus !== 'undefined' ? win.PermissionStatus.prototype : null;
                       win.navigator.permissions.query = markNative(function(desc) {
                         const name = desc && desc.name ? String(desc.name).toLowerCase() : '';
                         if (name === 'geolocation') {
-                          const st = {
+                          const st = attachProtoAndTag({
                             name: 'geolocation',
                             onchange: null,
                             _listeners: [],
                             addEventListener: markNative(function(type, fn) {
                               if (type === 'change' && typeof fn === 'function') st._listeners.push(fn);
-                            }, 'addEventListener'),
+                            }, 'addEventListener', 2),
                             removeEventListener: markNative(function(type, fn) {
                               st._listeners = st._listeners.filter(function(x) { return x !== fn; });
-                            }, 'removeEventListener')
-                          };
-                          Object.defineProperty(st, 'state', { get: markNative(() => geoPermState, 'get state'), configurable: true });
+                            }, 'removeEventListener', 2)
+                          }, permStProto, 'PermissionStatus');
+                          Object.defineProperty(st, 'state', { get: markNative(() => geoPermState, 'get state', 0), configurable: true });
                           geoPermStatusRefs.push(st);
                           return P.resolve(st);
                         }
@@ -2359,10 +2433,11 @@ object PrivacyFingerprintShield {
                             name === 'ambient-light-sensor' || name === 'midi' ||
                             name === 'clipboard-read' || name === 'clipboard-write' ||
                             name === 'persistent-storage' || name === 'background-sync') {
-                          return P.resolve({ state: 'prompt', onchange: null, addEventListener: function() {}, removeEventListener: function() {} });
+                          const st = attachProtoAndTag({ name: name, state: 'prompt', onchange: null, addEventListener: markNative(function() {}, 'addEventListener', 2), removeEventListener: markNative(function() {}, 'removeEventListener', 2) }, permStProto, 'PermissionStatus');
+                          return P.resolve(st);
                         }
                         return origPermQuery(desc);
-                      }, 'query');
+                      }, 'query', 1);
                     }
 
                     // Isolate Gamepads list so USB/Bluetooth controllers cannot correlate across browsers
@@ -2534,7 +2609,11 @@ object PrivacyFingerprintShield {
                     if (typeof win.HTMLCanvasElement !== 'undefined') patchCanvasGetContext(win.HTMLCanvasElement.prototype);
                     if (typeof win.OffscreenCanvas !== 'undefined') patchCanvasGetContext(win.OffscreenCanvas.prototype);
 
-                    const applyWebGlBufferNoise = function(pixels) {
+                    const applyWebGlBufferNoise = function(rawPixels, dstOffset) {
+                      const isByteBuf = rawPixels && (rawPixels instanceof Uint8Array || rawPixels instanceof Uint8ClampedArray);
+                      if (!isByteBuf) return;
+                      const off = (typeof dstOffset === 'number' && dstOffset > 0) ? dstOffset : 0;
+                      const pixels = off > 0 ? rawPixels.subarray(off) : rawPixels;
                       if (!pixels || pixels.length < 16 || typeof pixels[0] !== 'number') return;
                       const scanStep = Math.max(4, Math.floor(pixels.length / 4096) * 4);
                       const noiseStep = Math.max(4, Math.floor(pixels.length / 1024) * 4);
@@ -2556,8 +2635,7 @@ object PrivacyFingerprintShield {
                           }
                         }
                       }
-                      if (pixels.length <= 64 && !hasVariation && !(hasAlphaZero && hasNonZeroAlpha)) return;
-                      if (!hasVariation && !(hasAlphaZero && hasNonZeroAlpha)) return;
+                      if (pixels.length <= 64 && !hasVariation && !hasAlphaZero) return;
                       let changed = 0;
                       for (let i = 0; i + 3 < pixels.length; i += noiseStep) {
                         if (pixels[i + 3] > 0) {
@@ -2592,7 +2670,7 @@ object PrivacyFingerprintShield {
                             return Object.assign({}, res, { preserveDrawingBuffer: webglOrigPreserveMap.get(this) });
                           }
                           return res;
-                        }, 'getContextAttributes');
+                        }, 'getContextAttributes', 0);
                       }
                       if (proto.getParameter) {
                         const origParam = proto.getParameter;
@@ -2608,7 +2686,7 @@ object PrivacyFingerprintShield {
                           if (param === 0x0D3A) return new Int32Array([glMaxTex, glMaxTex]);
                           if (param === 0x846E) return new Float32Array([1, 1]);
                           return origParam.apply(this, arguments);
-                        }, 'getParameter');
+                        }, 'getParameter', 1);
                       }
                       if (proto.getExtension) {
                         const origGetExt = proto.getExtension;
@@ -2618,7 +2696,7 @@ object PrivacyFingerprintShield {
                             return { UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246 };
                           }
                           return ext;
-                        }, 'getExtension');
+                        }, 'getExtension', 1);
                       }
                       if (proto.getSupportedExtensions) {
                         const origSupExt = proto.getSupportedExtensions;
@@ -2628,17 +2706,17 @@ object PrivacyFingerprintShield {
                             exts.push('WEBGL_debug_renderer_info');
                           }
                           return exts;
-                        }, 'getSupportedExtensions');
+                        }, 'getSupportedExtensions', 0);
                       }
                       if (proto.readPixels) {
                         const origReadPixels = proto.readPixels;
-                        proto.readPixels = markNative(function(x, y, width, height, format, type, pixels) {
+                        proto.readPixels = markNative(function(x, y, width, height, format, type, pixels, dstOffset) {
                           const res = origReadPixels.apply(this, arguments);
                           try {
-                            applyWebGlBufferNoise(pixels);
+                            applyWebGlBufferNoise(pixels, dstOffset);
                           } catch (_) {}
                           return res;
-                        }, 'readPixels');
+                        }, 'readPixels', 7);
                       }
                     };
                     if (typeof win.WebGLRenderingContext !== 'undefined') maskWebGl(win.WebGLRenderingContext.prototype, false);
@@ -2834,18 +2912,21 @@ object PrivacyFingerprintShield {
                     }
                     if (typeof win.Element !== 'undefined' && win.Element.prototype.getClientRects) {
                       const origElRects = win.Element.prototype.getClientRects;
+                      const domRectListProto = typeof win.DOMRectList !== 'undefined' ? win.DOMRectList.prototype : null;
                       win.Element.prototype.getClientRects = markNative(function() {
                         const list = origElRects.apply(this, arguments);
                         if (!list || !list.length) return list;
-                        const out = [];
+                        const items = [];
                         const canAdj = typeof adjustFontDomRect === 'function';
                         for (let i = 0; i < list.length; i++) {
                           const adjusted = canAdj ? adjustFontDomRect(this, list[i]) : null;
-                          out.push(adjusted || jitterDomRect(list[i], true));
+                          items.push(adjusted || jitterDomRect(list[i], true));
                         }
-                        out.item = function(idx) { return out[idx] || null; };
+                        const out = attachProtoAndTag({ length: items.length, item: markNative(function(idx) { return items[idx] || null; }, 'item', 1) }, domRectListProto, 'DOMRectList');
+                        for (let i = 0; i < items.length; i++) out[i] = items[i];
+                        try { out[Symbol.iterator] = function() { return items[Symbol.iterator](); }; } catch (_) {}
                         return out;
-                      }, 'getClientRects');
+                      }, 'getClientRects', 0);
                     }
                     if (typeof win.Range !== 'undefined' && win.Range.prototype.getBoundingClientRect) {
                       const origRangeRect = win.Range.prototype.getBoundingClientRect;
@@ -2856,30 +2937,120 @@ object PrivacyFingerprintShield {
                           if (adjusted) return adjusted;
                         }
                         return jitterDomRect(rect, false);
-                      }, 'getBoundingClientRect');
+                      }, 'getBoundingClientRect', 0);
                     }
                     if (typeof win.Range !== 'undefined' && win.Range.prototype.getClientRects) {
                       const origRangeRects = win.Range.prototype.getClientRects;
+                      const domRectListProtoR = typeof win.DOMRectList !== 'undefined' ? win.DOMRectList.prototype : null;
                       win.Range.prototype.getClientRects = markNative(function() {
                         const list = origRangeRects.apply(this, arguments);
                         if (!list || !list.length) return list;
-                        const out = [];
+                        const items = [];
                         const canAdj = typeof adjustRangeFontDomRect === 'function';
                         for (let i = 0; i < list.length; i++) {
                           const adjusted = canAdj ? adjustRangeFontDomRect(this, list[i]) : null;
-                          out.push(adjusted || jitterDomRect(list[i], false));
+                          items.push(adjusted || jitterDomRect(list[i], false));
                         }
-                        out.item = function(idx) { return out[idx] || null; };
+                        const out = attachProtoAndTag({ length: items.length, item: markNative(function(idx) { return items[idx] || null; }, 'item', 1) }, domRectListProtoR, 'DOMRectList');
+                        for (let i = 0; i < items.length; i++) out[i] = items[i];
+                        try { out[Symbol.iterator] = function() { return items[Symbol.iterator](); }; } catch (_) {}
                         return out;
-                      }, 'getClientRects');
+                      }, 'getClientRects', 0);
+                    }
+
+                    // Block remote pages from probing localhost / private LAN / metadata ports (prevents local proxy port detection & LAN fingerprinting)
+                    const isLocalOrPrivateHost = function(h) {
+                      const host = String(h || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+                      if (!host) return false;
+                      if (host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '0.0.0.0' || host.endsWith('.local')) return true;
+                      if (host.startsWith('127.') || host.startsWith('169.254.') || host.startsWith('10.') || host.startsWith('192.168.')) return true;
+                      if (host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) return true;
+                      const m172 = host.match(/^172\.(\d+)\./);
+                      if (m172) {
+                        const oct2 = parseInt(m172[1], 10);
+                        if (oct2 >= 16 && oct2 <= 31) return true;
+                      }
+                      return false;
+                    };
+                    const currentHostLocal = win.location && isLocalOrPrivateHost(win.location.hostname);
+                    const isBlockedLocalProbeUrl = function(rawUrl) {
+                      if (currentHostLocal || !rawUrl) return false;
+                      try {
+                        const s = String(rawUrl).trim();
+                        if (!s || s.startsWith('data:') || s.startsWith('blob:') || s.startsWith('about:')) return false;
+                        const parsed = new win.URL(s, (win.location && win.location.href) ? win.location.href : 'https://example.com');
+                        const sch = (parsed.protocol || '').toLowerCase();
+                        if (sch !== 'http:' && sch !== 'https:' && sch !== 'ws:' && sch !== 'wss:') return false;
+                        return isLocalOrPrivateHost(parsed.hostname);
+                      } catch (_) {
+                        return false;
+                      }
+                    };
+                    if (typeof win.fetch === 'function') {
+                      const origFetch = win.fetch.bind(win);
+                      win.fetch = markNative(function(input, init) {
+                        const targetUrl = (input && typeof input === 'object' && 'url' in input) ? input.url : input;
+                        if (isBlockedLocalProbeUrl(targetUrl)) {
+                          return (win.Promise || Promise).reject(new (win.TypeError || TypeError)('Failed to fetch'));
+                        }
+                        return origFetch(input, init);
+                      }, 'fetch', 1);
+                    }
+                    if (win.XMLHttpRequest && win.XMLHttpRequest.prototype && win.XMLHttpRequest.prototype.open) {
+                      const origXhrOpen = win.XMLHttpRequest.prototype.open;
+                      win.XMLHttpRequest.prototype.open = markNative(function(method, url) {
+                        if (isBlockedLocalProbeUrl(url)) {
+                          const DomEx = win.DOMException || Error;
+                          throw new DomEx('Local network access blocked', 'SecurityError');
+                        }
+                        return origXhrOpen.apply(this, arguments);
+                      }, 'open', 2);
+                    }
+                    if (typeof win.WebSocket === 'function') {
+                      const OrigWs = win.WebSocket;
+                      const WrappedWs = markNative(function(url, protocols) {
+                        if (isBlockedLocalProbeUrl(url)) {
+                          const DomEx = win.DOMException || Error;
+                          throw new DomEx('Local WebSocket access blocked', 'SecurityError');
+                        }
+                        return protocols !== undefined ? new OrigWs(url, protocols) : new OrigWs(url);
+                      }, 'WebSocket', 1);
+                      WrappedWs.prototype = OrigWs.prototype;
+                      WrappedWs.CONNECTING = OrigWs.CONNECTING;
+                      WrappedWs.OPEN = OrigWs.OPEN;
+                      WrappedWs.CLOSING = OrigWs.CLOSING;
+                      WrappedWs.CLOSED = OrigWs.CLOSED;
+                      try { Object.defineProperty(win, 'WebSocket', { value: WrappedWs, writable: true, configurable: true }); } catch (_) {}
+                    }
+                    if (typeof win.EventSource === 'function') {
+                      const OrigEs = win.EventSource;
+                      const WrappedEs = markNative(function(url, cfg) {
+                        if (isBlockedLocalProbeUrl(url)) {
+                          const DomEx = win.DOMException || Error;
+                          throw new DomEx('Local EventSource access blocked', 'SecurityError');
+                        }
+                        return cfg !== undefined ? new OrigEs(url, cfg) : new OrigEs(url);
+                      }, 'EventSource', 1);
+                      WrappedEs.prototype = OrigEs.prototype;
+                      try { Object.defineProperty(win, 'EventSource', { value: WrappedEs, writable: true, configurable: true }); } catch (_) {}
+                    }
+                    if (win.navigator && typeof win.navigator.sendBeacon === 'function') {
+                      const origBeacon = win.navigator.sendBeacon.bind(win.navigator);
+                      win.navigator.sendBeacon = markNative(function(url, data) {
+                        if (isBlockedLocalProbeUrl(url)) return false;
+                        return origBeacon(url, data);
+                      }, 'sendBeacon', 1);
                     }
 
                     // Mask speechSynthesis voices cleanly matched to IP locale & profile without leaking host regional TTS voices
                     if (typeof win.speechSynthesis !== 'undefined') {
                       try {
                         const ss = win.speechSynthesis;
-                        const fakeVoices = $speechVoicesJs;
-                        const getVoicesFn = markNative(function() { return fakeVoices; }, 'getVoices');
+                        const ssvProto = typeof win.SpeechSynthesisVoice !== 'undefined' ? win.SpeechSynthesisVoice.prototype : null;
+                        const fakeVoices = ($speechVoicesJs).map(function(v) {
+                          return attachProtoAndTag(v, ssvProto, 'SpeechSynthesisVoice');
+                        });
+                        const getVoicesFn = markNative(function() { return fakeVoices; }, 'getVoices', 0);
                         const ssProto = Object.getPrototypeOf(ss);
                         if (ssProto && 'getVoices' in ssProto) {
                           Object.defineProperty(ssProto, 'getVoices', { value: getVoicesFn, configurable: true });

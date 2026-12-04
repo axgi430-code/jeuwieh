@@ -257,26 +257,104 @@ object AdvancedAntiDetectShield {
                     return origImportScripts.apply(this, resolved);
                   };
                 }
-                if (typeof workerSelf.fetch === 'function') {
-                  const origWFetch = workerSelf.fetch.bind(workerSelf);
-                  workerSelf.fetch = function(input, init) {
-                    if (typeof input === 'string') {
-                      return origWFetch(wResolveRelative(input), init);
-                    }
-                    return origWFetch(input, init);
-                  };
-                }
-
                 const wNativeMap = new WeakMap();
-                const wMarkNative = function(fn, fnName) {
+                const wMarkNative = function(fn, fnName, expectedLen) {
                   if (typeof fn === 'function') {
                     wNativeMap.set(fn, 'function ' + (fnName || '') + '() { [native code] }');
                     if (fnName) {
                       try { Object.defineProperty(fn, 'name', { value: fnName, configurable: true }); } catch (_) {}
                     }
+                    if (typeof expectedLen === 'number') {
+                      try { Object.defineProperty(fn, 'length', { value: expectedLen, configurable: true }); } catch (_) {}
+                    }
                   }
                   return fn;
                 };
+                const wAttachProtoAndTag = function(obj, nativeProto, tagName) {
+                  if (!obj || typeof obj !== 'object') return obj;
+                  try {
+                    if (nativeProto && Object.getPrototypeOf(obj) !== nativeProto) {
+                      Object.setPrototypeOf(obj, nativeProto);
+                    }
+                  } catch (_) {}
+                  if (tagName && typeof Symbol !== 'undefined' && Symbol.toStringTag) {
+                    try {
+                      Object.defineProperty(obj, Symbol.toStringTag, { value: tagName, configurable: true });
+                    } catch (_) {}
+                  }
+                  return obj;
+                };
+                const wBaseHrefStr = String(workerSelf.__blastWorkerBaseUrl || (workerSelf.location && workerSelf.location.href) || '');
+                const wIsLocalOrPrivateHost = function(h) {
+                  if (!h) return false;
+                  const s = String(h).trim().toLowerCase().replace(/^\[|\]$/g, '');
+                  if (!s) return false;
+                  if (s === 'localhost' || s.endsWith('.localhost') || s === '0.0.0.0' || s === '::1' || s === '::') return true;
+                  if (s.startsWith('127.') || s.startsWith('169.254.') || s.startsWith('fe80:')) return true;
+                  if (s.startsWith('10.') || s.startsWith('192.168.') || s.startsWith('fc') || s.startsWith('fd')) return true;
+                  const m172 = /^172\.(\d+)\./.exec(s);
+                  if (m172) {
+                    const second = parseInt(m172[1], 10);
+                    if (second >= 16 && second <= 31) return true;
+                  }
+                  return false;
+                };
+                const wPageHost = (function() {
+                  try { return new workerSelf.URL(wBaseHrefStr).hostname || ''; } catch (_) { return ''; }
+                })();
+                const wIsBlockedLocalUrl = function(rawUrl) {
+                  if (!rawUrl || wIsLocalOrPrivateHost(wPageHost)) return false;
+                  try {
+                    const resolved = wResolveRelative(typeof rawUrl === 'object' && rawUrl && 'url' in rawUrl ? rawUrl.url : String(rawUrl));
+                    const u = new workerSelf.URL(resolved, wBaseHrefStr || 'https://localhost.invalid/');
+                    return wIsLocalOrPrivateHost(u.hostname);
+                  } catch (_) { return false; }
+                };
+                if (typeof workerSelf.fetch === 'function') {
+                  const origWFetch = workerSelf.fetch.bind(workerSelf);
+                  workerSelf.fetch = wMarkNative(function(input, init) {
+                    const rawTarget = (typeof input === 'string') ? wResolveRelative(input) : input;
+                    if (wIsBlockedLocalUrl(rawTarget)) {
+                      const P = workerSelf.Promise || Promise;
+                      return P.reject(new TypeError('Failed to fetch'));
+                    }
+                    return origWFetch(rawTarget, init);
+                  }, 'fetch', 1);
+                }
+                if (workerSelf.XMLHttpRequest && workerSelf.XMLHttpRequest.prototype && workerSelf.XMLHttpRequest.prototype.open) {
+                  const origWXhrOpen = workerSelf.XMLHttpRequest.prototype.open;
+                  workerSelf.XMLHttpRequest.prototype.open = wMarkNative(function(method, url) {
+                    const resolved = wResolveRelative(url);
+                    if (wIsBlockedLocalUrl(resolved)) {
+                      throw new workerSelf.DOMException('Network access to local host blocked', 'SecurityError');
+                    }
+                    const args = Array.prototype.slice.call(arguments);
+                    args[1] = resolved;
+                    return origWXhrOpen.apply(this, args);
+                  }, 'open', 2);
+                }
+                if (typeof workerSelf.WebSocket === 'function') {
+                  const OrigWWS = workerSelf.WebSocket;
+                  const WrappedWWS = wMarkNative(function(url, protocols) {
+                    if (wIsBlockedLocalUrl(url)) {
+                      throw new workerSelf.DOMException('WebSocket local host blocked', 'SecurityError');
+                    }
+                    return arguments.length > 1 ? new OrigWWS(url, protocols) : new OrigWWS(url);
+                  }, 'WebSocket', 1);
+                  WrappedWWS.prototype = OrigWWS.prototype;
+                  try { Object.defineProperty(workerSelf, 'WebSocket', { value: WrappedWWS, writable: true, configurable: true }); } catch (_) {}
+                }
+                if (typeof workerSelf.EventSource === 'function') {
+                  const OrigWES = workerSelf.EventSource;
+                  const WrappedWES = wMarkNative(function(url, opts) {
+                    if (wIsBlockedLocalUrl(url)) {
+                      throw new workerSelf.DOMException('EventSource local host blocked', 'SecurityError');
+                    }
+                    return arguments.length > 1 ? new OrigWES(url, opts) : new OrigWES(url);
+                  }, 'EventSource', 1);
+                  WrappedWES.prototype = OrigWES.prototype;
+                  try { Object.defineProperty(workerSelf, 'EventSource', { value: WrappedWES, writable: true, configurable: true }); } catch (_) {}
+                }
                 if (workerSelf.Function && workerSelf.Function.prototype && workerSelf.Function.prototype.toString) {
                   const origWToStr = workerSelf.Function.prototype.toString;
                   const wrappedWToStr = wMarkNative(function() {
@@ -333,7 +411,7 @@ object AdvancedAntiDetectShield {
                     } else if ('cpuPerformance' in wNavProto) {
                       wDef(wNavProto, 'cpuPerformance', () => ${spec.cpuPerformanceTier});
                     }
-                    wDef(wNavProto, 'connection', () => ({
+                    const wConnObj = {
                       ${if (spec.isMobile) "type: '${if (spec.canvasPixelSeed % 3 == 0) "wifi" else "cellular"}'," else ""}
                       effectiveType: '4g',
                       rtt: ${spec.netRttMs},
@@ -341,7 +419,9 @@ object AdvancedAntiDetectShield {
                       downlinkMax: 100,
                       saveData: false,
                       onchange: null${if (spec.isMobile) ",\n                      ontypechange: null" else ""}
-                    }));
+                    };
+                    wAttachProtoAndTag(wConnObj, workerSelf.NetworkInformation ? workerSelf.NetworkInformation.prototype : null, 'NetworkInformation');
+                    wDef(wNavProto, 'connection', () => wConnObj);
                     const wBrands = [
                       { brand: 'Chromium', version: '$chMajorEsc' },
                       { brand: '$brandNameEsc', version: '$brandMajorEsc' },
@@ -377,11 +457,12 @@ object AdvancedAntiDetectShield {
                           });
                         }
                         return P.resolve(out);
-                      }, 'getHighEntropyValues'),
+                      }, 'getHighEntropyValues', 1),
                       toJSON: wMarkNative(function() {
                         return { brands: wBrands, mobile: ${spec.isMobile}, platform: '$chPlatformEsc' };
-                      }, 'toJSON')
+                      }, 'toJSON', 0)
                     };
+                    wAttachProtoAndTag(wUaData, workerSelf.NavigatorUAData ? workerSelf.NavigatorUAData.prototype : null, 'NavigatorUAData');
                     wDef(wNavProto, 'userAgentData', () => wUaData);
                   }
                 }
@@ -440,9 +521,9 @@ object AdvancedAntiDetectShield {
                     };
                     WrappedWDTF.prototype = OrigWDTF.prototype;
                     if (typeof OrigWDTF.supportedLocalesOf === 'function') {
-                      WrappedWDTF.supportedLocalesOf = wMarkNative(OrigWDTF.supportedLocalesOf.bind(OrigWDTF), 'supportedLocalesOf');
+                      WrappedWDTF.supportedLocalesOf = wMarkNative(OrigWDTF.supportedLocalesOf.bind(OrigWDTF), 'supportedLocalesOf', 1);
                     }
-                    wMarkNative(WrappedWDTF, 'DateTimeFormat');
+                    wMarkNative(WrappedWDTF, 'DateTimeFormat', 0);
                     try { Object.defineProperty(WIntl, 'DateTimeFormat', { value: WrappedWDTF, writable: true, configurable: true }); } catch (_) {}
                   }
                   ['NumberFormat', 'Collator', 'RelativeTimeFormat', 'PluralRules', 'ListFormat', 'DisplayNames', 'Segmenter', 'DurationFormat'].forEach(function(cname) {
@@ -454,9 +535,9 @@ object AdvancedAntiDetectShield {
                     };
                     WrappedC.prototype = OrigC.prototype;
                     if (typeof OrigC.supportedLocalesOf === 'function') {
-                      WrappedC.supportedLocalesOf = wMarkNative(OrigC.supportedLocalesOf.bind(OrigC), 'supportedLocalesOf');
+                      WrappedC.supportedLocalesOf = wMarkNative(OrigC.supportedLocalesOf.bind(OrigC), 'supportedLocalesOf', 1);
                     }
-                    wMarkNative(WrappedC, cname);
+                    wMarkNative(WrappedC, cname, 0);
                     try { Object.defineProperty(WIntl, cname, { value: WrappedC, writable: true, configurable: true }); } catch (_) {}
                   });
                 }
@@ -465,7 +546,7 @@ object AdvancedAntiDetectShield {
                   workerSelf.Number.prototype.toLocaleString = wMarkNative(function(locales, options) {
                     const useLoc = wNeedsLoc(locales) ? '$localeEsc' : locales;
                     try { return origWNumToLoc.call(this, useLoc, options); } catch (_) { return origWNumToLoc.apply(this, arguments); }
-                  }, 'toLocaleString');
+                  }, 'toLocaleString', 0);
                 }
                 if (workerSelf.Date && workerSelf.Date.prototype) {
                   const WDate = workerSelf.Date;
@@ -580,28 +661,46 @@ object AdvancedAntiDetectShield {
                     const img = origWOffGetImg.apply(this, arguments);
                     if (img && img.data) wApplyNoise(img.data);
                     return img;
-                  }, 'getImageData');
+                  }, 'getImageData', 4);
                 }
-                if (typeof workerSelf.OffscreenCanvas !== 'undefined' && workerSelf.OffscreenCanvas.prototype.convertToBlob) {
-                  const origConvBlob = workerSelf.OffscreenCanvas.prototype.convertToBlob;
-                  workerSelf.OffscreenCanvas.prototype.convertToBlob = wMarkNative(function() {
-                    try {
-                      if (this.width > 0 && this.height > 0 && this.width <= 2048 && this.height <= 2048 && origWOffGetImg) {
-                        const ctx = this.getContext('2d');
-                        if (ctx) {
-                          const clone = new workerSelf.OffscreenCanvas(this.width, this.height);
-                          const cctx = clone.getContext('2d');
-                          if (cctx) {
-                            const img = origWOffGetImg.call(ctx, 0, 0, this.width, this.height);
-                            wApplyNoise(img.data);
-                            cctx.putImageData(img, 0, 0);
-                            return origConvBlob.apply(clone, arguments);
+                if (typeof workerSelf.OffscreenCanvas !== 'undefined') {
+                  if (workerSelf.OffscreenCanvas.prototype.convertToBlob) {
+                    const origConvBlob = workerSelf.OffscreenCanvas.prototype.convertToBlob;
+                    workerSelf.OffscreenCanvas.prototype.convertToBlob = wMarkNative(function() {
+                      try {
+                        if (this.width > 0 && this.height > 0 && this.width <= 2048 && this.height <= 2048 && origWOffGetImg) {
+                          const ctx = this.getContext('2d');
+                          if (ctx) {
+                            const clone = new workerSelf.OffscreenCanvas(this.width, this.height);
+                            const cctx = clone.getContext('2d');
+                            if (cctx) {
+                              const img = origWOffGetImg.call(ctx, 0, 0, this.width, this.height);
+                              wApplyNoise(img.data);
+                              cctx.putImageData(img, 0, 0);
+                              return origConvBlob.apply(clone, arguments);
+                            }
                           }
                         }
-                      }
-                    } catch (_) {}
-                    return origConvBlob.apply(this, arguments);
-                  }, 'convertToBlob');
+                      } catch (_) {}
+                      return origConvBlob.apply(this, arguments);
+                    }, 'convertToBlob', 0);
+                  }
+                  if (workerSelf.OffscreenCanvas.prototype.transferToImageBitmap) {
+                    const origTransferBmp = workerSelf.OffscreenCanvas.prototype.transferToImageBitmap;
+                    workerSelf.OffscreenCanvas.prototype.transferToImageBitmap = wMarkNative(function() {
+                      try {
+                        if (this.width > 0 && this.height > 0 && this.width <= 2048 && this.height <= 2048 && origWOffGetImg) {
+                          const ctx = this.getContext('2d');
+                          if (ctx) {
+                            const img = origWOffGetImg.call(ctx, 0, 0, this.width, this.height);
+                            wApplyNoise(img.data);
+                            ctx.putImageData(img, 0, 0);
+                          }
+                        }
+                      } catch (_) {}
+                      return origTransferBmp.apply(this, arguments);
+                    }, 'transferToImageBitmap', 0);
+                  }
                 }
 
                 const wMaskGl = function(proto, isWebGl2) {
@@ -709,24 +808,17 @@ object AdvancedAntiDetectShield {
                   }
                   if (proto.readPixels) {
                     const oRP = proto.readPixels;
-                    proto.readPixels = wMarkNative(function(x, y, w, h, fmt, typ, pixels) {
+                    proto.readPixels = wMarkNative(function(x, y, w, h, fmt, typ, rawPixels, dstOffset) {
                       const res = oRP.apply(this, arguments);
                       try {
-                        if (pixels && pixels.length >= 16 && typeof pixels[0] === 'number') {
-                          const noiseStep = Math.max(4, Math.floor(pixels.length / 1024) * 4);
-                          let changed = 0;
-                          for (let i = 0; i + 3 < pixels.length; i += noiseStep) {
-                            if (pixels[i + 3] > 0) {
-                              const mix = (${spec.canvasPixelSeed} + i) % 7;
-                              pixels[i] = (pixels[i] ^ (((${spec.canvasDeltaR} + mix) & 3) || 1)) & 255;
-                              pixels[i + 1] = (pixels[i + 1] ^ (((${spec.canvasDeltaG} + mix) & 3) || 1)) & 255;
-                              pixels[i + 2] = (pixels[i + 2] ^ (((${spec.canvasDeltaB} + mix) & 3) || 1)) & 255;
-                              changed++;
-                            }
-                          }
-                          if (changed === 0) {
-                            const lim = Math.min(pixels.length - 3, 131072);
-                            for (let i = 0; i < lim && changed < 16; i += 4) {
+                        const isByteBuf = rawPixels && (rawPixels instanceof Uint8Array || rawPixels instanceof Uint8ClampedArray);
+                        if (isByteBuf) {
+                          const off = (typeof dstOffset === 'number' && dstOffset > 0) ? dstOffset : 0;
+                          const pixels = off > 0 ? rawPixels.subarray(off) : rawPixels;
+                          if (pixels && pixels.length >= 16 && typeof pixels[0] === 'number') {
+                            const noiseStep = Math.max(4, Math.floor(pixels.length / 1024) * 4);
+                            let changed = 0;
+                            for (let i = 0; i + 3 < pixels.length; i += noiseStep) {
                               if (pixels[i + 3] > 0) {
                                 const mix = (${spec.canvasPixelSeed} + i) % 7;
                                 pixels[i] = (pixels[i] ^ (((${spec.canvasDeltaR} + mix) & 3) || 1)) & 255;
@@ -735,11 +827,23 @@ object AdvancedAntiDetectShield {
                                 changed++;
                               }
                             }
+                            if (changed === 0) {
+                              const lim = Math.min(pixels.length - 3, 131072);
+                              for (let i = 0; i < lim && changed < 16; i += 4) {
+                                if (pixels[i + 3] > 0) {
+                                  const mix = (${spec.canvasPixelSeed} + i) % 7;
+                                  pixels[i] = (pixels[i] ^ (((${spec.canvasDeltaR} + mix) & 3) || 1)) & 255;
+                                  pixels[i + 1] = (pixels[i + 1] ^ (((${spec.canvasDeltaG} + mix) & 3) || 1)) & 255;
+                                  pixels[i + 2] = (pixels[i + 2] ^ (((${spec.canvasDeltaB} + mix) & 3) || 1)) & 255;
+                                  changed++;
+                                }
+                              }
+                            }
                           }
                         }
                       } catch (_) {}
                       return res;
-                    }, 'readPixels');
+                    }, 'readPixels', 7);
                   }
                 };
                 if (typeof workerSelf.WebGLRenderingContext !== 'undefined') wMaskGl(workerSelf.WebGLRenderingContext.prototype, false);
@@ -850,9 +954,9 @@ object AdvancedAntiDetectShield {
                 };
                 WrappedC.prototype = OrigC.prototype;
                 if (typeof OrigC.supportedLocalesOf === 'function') {
-                  WrappedC.supportedLocalesOf = markNative(OrigC.supportedLocalesOf.bind(OrigC), 'supportedLocalesOf');
+                  WrappedC.supportedLocalesOf = markNative(OrigC.supportedLocalesOf.bind(OrigC), 'supportedLocalesOf', 1);
                 }
-                markNative(WrappedC, cname);
+                markNative(WrappedC, cname, 0);
                 try {
                   Object.defineProperty(win.Intl, cname, {
                     value: WrappedC,
@@ -871,7 +975,7 @@ object AdvancedAntiDetectShield {
                 } catch (_) {
                   return origNumToLoc.apply(this, arguments);
                 }
-              }, 'toLocaleString');
+              }, 'toLocaleString', 0);
             }
             if (win.String && win.String.prototype && win.String.prototype.localeCompare) {
               const origStrLocCmp = win.String.prototype.localeCompare;
@@ -882,32 +986,50 @@ object AdvancedAntiDetectShield {
                 } catch (_) {
                   return origStrLocCmp.apply(this, arguments);
                 }
-              }, 'localeCompare');
+              }, 'localeCompare', 1);
             }
 
-            // 2) OffscreenCanvas convertToBlob noise consistency
-            if (typeof win.OffscreenCanvas !== 'undefined' && win.OffscreenCanvas.prototype.convertToBlob) {
-              const origMainConvBlob = win.OffscreenCanvas.prototype.convertToBlob;
+            // 2) OffscreenCanvas convertToBlob & transferToImageBitmap noise consistency
+            if (typeof win.OffscreenCanvas !== 'undefined') {
               const origMainOffImg = win.OffscreenCanvasRenderingContext2D &&
                 win.OffscreenCanvasRenderingContext2D.prototype.getImageData;
-              win.OffscreenCanvas.prototype.convertToBlob = markNative(function() {
-                try {
-                  if (this.width > 0 && this.height > 0 && this.width <= 2048 && this.height <= 2048 && origMainOffImg) {
-                    const ctx = this.getContext('2d');
-                    if (ctx) {
-                      const clone = new win.OffscreenCanvas(this.width, this.height);
-                      const cctx = clone.getContext('2d');
-                      if (cctx) {
-                        const img = origMainOffImg.call(ctx, 0, 0, this.width, this.height);
-                        applyPixelNoise(img.data);
-                        cctx.putImageData(img, 0, 0);
-                        return origMainConvBlob.apply(clone, arguments);
+              if (win.OffscreenCanvas.prototype.convertToBlob) {
+                const origMainConvBlob = win.OffscreenCanvas.prototype.convertToBlob;
+                win.OffscreenCanvas.prototype.convertToBlob = markNative(function() {
+                  try {
+                    if (this.width > 0 && this.height > 0 && this.width <= 2048 && this.height <= 2048 && origMainOffImg) {
+                      const ctx = this.getContext('2d');
+                      if (ctx) {
+                        const clone = new win.OffscreenCanvas(this.width, this.height);
+                        const cctx = clone.getContext('2d');
+                        if (cctx) {
+                          const img = origMainOffImg.call(ctx, 0, 0, this.width, this.height);
+                          applyPixelNoise(img.data);
+                          cctx.putImageData(img, 0, 0);
+                          return origMainConvBlob.apply(clone, arguments);
+                        }
                       }
                     }
-                  }
-                } catch (_) {}
-                return origMainConvBlob.apply(this, arguments);
-              }, 'convertToBlob');
+                  } catch (_) {}
+                  return origMainConvBlob.apply(this, arguments);
+                }, 'convertToBlob', 0);
+              }
+              if (win.OffscreenCanvas.prototype.transferToImageBitmap) {
+                const origMainTransferBmp = win.OffscreenCanvas.prototype.transferToImageBitmap;
+                win.OffscreenCanvas.prototype.transferToImageBitmap = markNative(function() {
+                  try {
+                    if (this.width > 0 && this.height > 0 && this.width <= 2048 && this.height <= 2048 && origMainOffImg) {
+                      const ctx = this.getContext('2d');
+                      if (ctx) {
+                        const img = origMainOffImg.call(ctx, 0, 0, this.width, this.height);
+                        applyPixelNoise(img.data);
+                        ctx.putImageData(img, 0, 0);
+                      }
+                    }
+                  } catch (_) {}
+                  return origMainTransferBmp.apply(this, arguments);
+                }, 'transferToImageBitmap', 0);
+              }
             }
 
             // 3) Web Worker & Blob-Worker Shield Injection (Prevents Window vs Worker Mismatch)
@@ -1100,6 +1222,7 @@ object AdvancedAntiDetectShield {
                     return $baseUsedHeap + drift;
                   }
                 };
+                attachProtoAndTag(memObj, null, 'MemoryInfo');
                 def(win.performance, 'memory', () => memObj);
               } catch (_) {}
             }
@@ -1150,9 +1273,10 @@ object AdvancedAntiDetectShield {
                   saveData: false,
                   onchange: null,
                   ${if (spec.isMobile) "ontypechange: null," else ""}
-                  addEventListener: markNative(function() {}, 'addEventListener'),
-                  removeEventListener: markNative(function() {}, 'removeEventListener')
+                  addEventListener: markNative(function() {}, 'addEventListener', 2),
+                  removeEventListener: markNative(function() {}, 'removeEventListener', 2)
                 };
+                attachProtoAndTag(liveConn, win.NetworkInformation ? win.NetworkInformation.prototype : null, 'NetworkInformation');
                 def(win.Navigator ? win.Navigator.prototype : win.navigator, 'connection', () => liveConn);
 
                 const liveBatObj = {
@@ -1164,12 +1288,13 @@ object AdvancedAntiDetectShield {
                   onchargingtimechange: null,
                   ondischargingtimechange: null,
                   onlevelchange: null,
-                  addEventListener: markNative(function() {}, 'addEventListener'),
-                  removeEventListener: markNative(function() {}, 'removeEventListener')
+                  addEventListener: markNative(function() {}, 'addEventListener', 2),
+                  removeEventListener: markNative(function() {}, 'removeEventListener', 2)
                 };
+                attachProtoAndTag(liveBatObj, win.BatteryManager ? win.BatteryManager.prototype : null, 'BatteryManager');
                 const liveGetBattery = markNative(function() {
                   return (win.Promise || Promise).resolve(liveBatObj);
-                }, 'getBattery');
+                }, 'getBattery', 0);
                 if (win.Navigator && win.Navigator.prototype) {
                   Object.defineProperty(win.Navigator.prototype, 'getBattery', {
                     value: liveGetBattery,
@@ -1180,7 +1305,7 @@ object AdvancedAntiDetectShield {
               } catch (_) {}
             }
 
-            if (${spec.isMobile} && win.visualViewport) {
+            if (win.visualViewport) {
               try {
                 const vvProto = Object.getPrototypeOf(win.visualViewport);
                 if (vvProto) {

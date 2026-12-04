@@ -222,6 +222,10 @@ class LocalHeaderSanitizerProxy(
         destPort: Int,
         profile: RequestSanitizerProfile
     ) {
+        if (isLocalNetworkProbeBlocked(destHost, emptyList(), profile)) {
+            writeSimpleError(rawClientOut, 403, "Forbidden")
+            return
+        }
         val upstreamSocket = openUpstreamTlsSocket(destHost, destPort, profile)
         if (upstreamSocket == null) {
             writeSimpleError(rawClientOut, 502, "Upstream Connection Failed")
@@ -278,6 +282,13 @@ class LocalHeaderSanitizerProxy(
             val method = reqLineParts.getOrNull(0)?.uppercase(Locale.US) ?: "GET"
 
             val rawHeaderPairs = parseHeaderLines(reqLines.drop(1))
+            val innerHost = normalizeHostOnly(
+                rawHeaderPairs.firstOrNull { it.first.equals("Host", ignoreCase = true) }?.second.orEmpty()
+            )
+            if (isLocalNetworkProbeBlocked(innerHost, rawHeaderPairs, profile)) {
+                writeSimpleError(clientOut, 403, "Forbidden")
+                return
+            }
             val contentLength = rawHeaderPairs
                 .firstOrNull { it.first.equals("Content-Length", ignoreCase = true) }
                 ?.second?.toLongOrNull() ?: 0L
@@ -391,6 +402,10 @@ class LocalHeaderSanitizerProxy(
         }
         if (destHost.isBlank()) {
             writeSimpleError(clientOut, 400, "Bad Request")
+            return
+        }
+        if (isLocalNetworkProbeBlocked(destHost, rawHeaders, profile)) {
+            writeSimpleError(clientOut, 403, "Forbidden")
             return
         }
 
@@ -889,8 +904,15 @@ class LocalHeaderSanitizerProxy(
             "via",
             "forwarded",
             "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
             "x-real-ip",
             "x-client-ip",
+            "x-proxyuser-ip",
+            "true-client-ip",
+            "x-originating-ip",
+            "x-remote-ip",
+            "x-remote-addr",
             "x-wap-profile",
             "x-att-deviceid",
             "x-uidh",
@@ -996,6 +1018,57 @@ class LocalHeaderSanitizerProxy(
                 if (endBracket > 0) return trimmed.substring(1, endBracket)
             }
             return trimmed.substringBefore(':')
+        }
+
+        fun isLoopbackOrMetadataHost(host: String): Boolean {
+            val clean = normalizeHostOnly(host)
+            if (clean.isBlank()) return false
+            if (clean == "localhost" || clean.endsWith(".localhost")) return true
+            if (clean == "0.0.0.0" || clean == "::1" || clean == "::") return true
+            if (clean.startsWith("127.") || clean.startsWith("169.254.") || clean.startsWith("fe80:")) return true
+            return false
+        }
+
+        fun isPrivateLanHost(host: String): Boolean {
+            val clean = normalizeHostOnly(host)
+            if (clean.isBlank()) return false
+            if (clean.startsWith("10.") || clean.startsWith("192.168.")) return true
+            if (clean.startsWith("fc") || clean.startsWith("fd")) return true
+            if (clean.startsWith("172.")) {
+                val second = clean.removePrefix("172.").substringBefore('.').toIntOrNull()
+                if (second != null && second in 16..31) return true
+            }
+            return false
+        }
+
+        fun isLocalNetworkProbeBlocked(
+            destHost: String,
+            headers: List<Pair<String, String>>,
+            profile: RequestSanitizerProfile
+        ): Boolean {
+            if (!profile.shieldEnabled) return false
+            val cleanDest = normalizeHostOnly(destHost)
+            if (cleanDest.isBlank()) return false
+            if (isLoopbackOrMetadataHost(cleanDest)) return true
+            if (!isPrivateLanHost(cleanDest)) return false
+
+            val secFetchSite = headers.firstOrNull { it.first.equals("Sec-Fetch-Site", ignoreCase = true) }?.second.orEmpty()
+            if (secFetchSite.equals("cross-site", ignoreCase = true)) return true
+
+            val originHost = headers.firstOrNull { it.first.equals("Origin", ignoreCase = true) }?.second
+                ?.let { runCatching { URL(it).host }.getOrNull() }
+                .orEmpty()
+            if (originHost.isNotBlank() && !isLoopbackOrMetadataHost(originHost) && !isPrivateLanHost(originHost)) {
+                return true
+            }
+
+            val refererHost = headers.firstOrNull { it.first.equals("Referer", ignoreCase = true) }?.second
+                ?.let { runCatching { URL(it).host }.getOrNull() }
+                .orEmpty()
+            if (refererHost.isNotBlank() && !isLoopbackOrMetadataHost(refererHost) && !isPrivateLanHost(refererHost)) {
+                return true
+            }
+            return false
         }
 
         fun sanitizeReferer(referer: String, hostHeader: String): String {

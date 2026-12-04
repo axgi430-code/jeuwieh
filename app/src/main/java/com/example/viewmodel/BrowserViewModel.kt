@@ -421,23 +421,35 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val activeId = allWithTabs.firstOrNull { it.browser.isActive }?.browser?.id
                 ?: sessions.firstOrNull()?.id.orEmpty()
 
-            _browserSessions.value = sessions
+            val queuedAutoUrl = pendingAutomationUrl
+            val preSessions = sessions.map { s ->
+                if (queuedAutoUrl.isNullOrBlank() && s.id == activeId && s.tabs.any { it.url.isNotBlank() }) {
+                    s.copy(
+                        tabs = s.tabs.map { t ->
+                            if (t.url.isNotBlank()) t.copy(loadRequestId = 0L, isLoading = true, progress = 10) else t
+                        }
+                    )
+                } else {
+                    s
+                }
+            }
+
+            _browserSessions.value = preSessions
             _activeBrowserId.value = activeId
 
             val caTrusted = utlsEngineManager.isCaTrustedBySystem()
-            sessions.forEach { session ->
+            preSessions.forEach { session ->
                 tunnelManagerFor(session.id)
                 refreshBackgroundBrowserStatusIndicators(session, caTrusted)
             }
 
-            val activeSession = sessions.firstOrNull { it.id == activeId }
+            val activeSession = preSessions.firstOrNull { it.id == activeId }
             TelegramAutomationBus.setAutoEnabled(getApplication(), activeSession?.autoEnabled == true)
 
             if (activeId.isNotBlank()) {
                 repository.seedDefaultPinnedLinksIfEmpty(activeId)
             }
 
-            val queuedAutoUrl = pendingAutomationUrl
             val startupLink = if (queuedAutoUrl.isNullOrBlank() && !hasAppliedDefaultOpen && activeId.isNotBlank()) {
                 repository.getDefaultOpenLink(activeId)
             } else {
@@ -445,11 +457,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
             val startupTab = activeSession?.activeTab
             val willAutoOpenStartup = startupLink != null && startupTab != null && startupTab.url.isBlank()
+            val hasRestoredActiveTab = activeSession != null && !willAutoOpenStartup && queuedAutoUrl.isNullOrBlank() &&
+                activeSession.tabs.any { it.url.isNotBlank() }
 
             if (activeSession != null) {
                 syncSanitizerHeaderProfileImmediately(activeSession)
                 reconcileNetworkProxyRouting(silent = true)
-                if (willAutoOpenStartup) {
+                if (willAutoOpenStartup || hasRestoredActiveTab) {
                     withTimeoutOrNull(2200L) {
                         if (activeSession.proxyEnabled && activeSession.isProxyConfigured) {
                             val creds = if (activeSession.proxyHasCredentials) secureProxyStore.loadCredentials(activeSession.id) else null
@@ -465,6 +479,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         } else {
                             syncDirectTimezoneNow(activeSession.id, reloadIfGeoChanged = false)
                         }
+                    }
+                    val bootLoadId = System.nanoTime()
+                    updateBrowserInState(activeSession.id) { cur ->
+                        cur.copy(
+                            tabs = cur.tabs.map { t ->
+                                if (t.url.isNotBlank() && t.loadRequestId == 0L) {
+                                    t.copy(loadRequestId = bootLoadId)
+                                } else {
+                                    t
+                                }
+                            }
+                        )
                     }
                 } else if (activeSession.proxyEnabled && activeSession.isProxyConfigured) {
                     val creds = if (activeSession.proxyHasCredentials) secureProxyStore.loadCredentials(activeSession.id) else null
@@ -659,6 +685,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun switchBrowser(browserId: String) {
         if (_activeBrowserId.value == browserId) return
         val target = _browserSessions.value.firstOrNull { it.id == browserId } ?: return
+        val needsSwitchGeoWait = webViewStore.getTimezoneForBrowser(browserId).isBlank() &&
+            target.tabs.any { it.url.isNotBlank() && it.loadRequestId == 1L }
+        if (needsSwitchGeoWait) {
+            updateBrowserInState(browserId) { cur ->
+                cur.copy(
+                    tabs = cur.tabs.map { t ->
+                        if (t.url.isNotBlank() && t.loadRequestId == 1L) t.copy(loadRequestId = 0L, isLoading = true, progress = 10) else t
+                    }
+                )
+            }
+        }
         _activeBrowserId.value = browserId
         webViewStore.pauseInactiveBrowsers(browserId)
         syncSanitizerHeaderProfileImmediately(target)
@@ -669,20 +706,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.seedDefaultPinnedLinksIfEmpty(browserId)
             reconcileNetworkProxyRouting(silent = true)
             val tState = _tunnelStatesByBrowser.value[browserId]
-            if (tState !is TunnelState.Connected) {
+            if (needsSwitchGeoWait && tState !is TunnelState.Connected) {
+                awaitOrRunGeoSyncForBrowser(target)
+                val loadId = System.nanoTime()
+                updateBrowserInState(browserId) { cur ->
+                    cur.copy(
+                        tabs = cur.tabs.map { t ->
+                            if (t.url.isNotBlank() && t.loadRequestId == 0L) t.copy(loadRequestId = loadId) else t
+                        }
+                    )
+                }
+            } else if (tState !is TunnelState.Connected && webViewStore.getTimezoneForBrowser(browserId).isBlank()) {
                 if (target.proxyEnabled && target.isProxyConfigured) {
-                    if (webViewStore.getTimezoneForBrowser(browserId).isBlank()) {
-                        val creds = if (target.proxyHasCredentials) secureProxyStore.loadCredentials(browserId) else null
-                        syncProxyTimezoneAsync(
-                            browserId,
-                            target.proxyHost,
-                            target.proxyPort,
-                            creds?.username.orEmpty(),
-                            creds?.password.orEmpty(),
-                            parseTunnelProtocol(target.proxyProtocol)
-                        )
-                    }
-                } else if (webViewStore.getTimezoneForBrowser(browserId).isBlank()) {
+                    val creds = if (target.proxyHasCredentials) secureProxyStore.loadCredentials(browserId) else null
+                    syncProxyTimezoneAsync(
+                        browserId,
+                        target.proxyHost,
+                        target.proxyPort,
+                        creds?.username.orEmpty(),
+                        creds?.password.orEmpty(),
+                        parseTunnelProtocol(target.proxyProtocol)
+                    )
+                } else {
                     syncDirectTimezoneAsync(browserId)
                 }
             }
@@ -784,11 +829,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (normalized.isBlank()) return
         val browser = _browserSessions.value.firstOrNull { it.id == browserId } ?: return
         val tabId = UUID.randomUUID().toString()
+        val needsGeoWait = webViewStore.getTimezoneForBrowser(browser.id).isBlank() ||
+            geoSyncJobs[browser.id]?.isActive == true
         val newTab = TabSession(
             id = tabId,
             url = normalized,
             title = UrlUtils.extractHost(normalized).ifBlank { normalized },
-            loadRequestId = System.nanoTime()
+            isLoading = needsGeoWait,
+            progress = if (needsGeoWait) 10 else 0,
+            loadRequestId = if (needsGeoWait) 0L else System.nanoTime()
         )
         val newTabs = browser.tabs + newTab
         val newIndex = newTabs.lastIndex
@@ -806,6 +855,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             )
             repository.updateActiveTabIndex(browserId, newIndex)
+            if (needsGeoWait) {
+                awaitOrRunGeoSyncForBrowser(browser)
+                updateTabInState(browserId, tabId) {
+                    if (it.url == normalized && it.loadRequestId == 0L) {
+                        it.copy(loadRequestId = System.nanoTime())
+                    } else {
+                        it
+                    }
+                }
+            }
         }
     }
 
