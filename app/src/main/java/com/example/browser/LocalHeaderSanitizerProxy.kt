@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -247,83 +248,172 @@ class LocalHeaderSanitizerProxy(
 
         try {
             tlsClient.use { clientTls ->
-                upstreamSocket.use { remoteTls ->
-                    proxySanitizedHttpStream(clientTls, remoteTls, profile)
-                }
+                proxySanitizedHttpStream(clientTls, upstreamSocket, destHost, destPort, profile)
             }
         } finally {
-            untrackSocket(profile.browserId, upstreamSocket)
+            // Active upstream sockets are untracked & closed inside proxySanitizedHttpStream's finally
         }
     }
 
     private fun proxySanitizedHttpStream(
         clientSock: Socket,
-        remoteSock: Socket,
+        initialRemoteSock: Socket,
+        destHost: String,
+        destPort: Int,
         initialProfile: RequestSanitizerProfile
     ) {
         val clientIn = BufferedInputStream(clientSock.getInputStream(), 32 * 1024)
         val clientOut = clientSock.getOutputStream()
-        val remoteIn = BufferedInputStream(remoteSock.getInputStream(), 32 * 1024)
-        val remoteOut = remoteSock.getOutputStream()
+        var activeRemote: Socket? = initialRemoteSock
+        var remoteIn = BufferedInputStream(initialRemoteSock.getInputStream(), 32 * 1024)
+        var remoteOut = initialRemoteSock.getOutputStream()
+        var requestsSentOnRemote = 0
 
-        while (true) {
-            val reqHeaderBytes = readHeaderBlock(clientIn) ?: break
-            val reqText = String(reqHeaderBytes, StandardCharsets.ISO_8859_1)
-            val reqLines = reqText.split("\r\n", "\n").filter { it.isNotEmpty() }
-            if (reqLines.isEmpty()) break
-
-            val latestProfile = activeProfile
-            if (hasCrossBrowserMismatch(initialProfile.browserId, latestProfile.browserId)) {
-                break
-            }
-            val profile = latestProfile.takeIf { it.browserId == initialProfile.browserId || initialProfile.browserId.isBlank() }
-                ?: initialProfile
-            val reqLineParts = reqLines[0].split(" ", limit = 3)
-            val method = reqLineParts.getOrNull(0)?.uppercase(Locale.US) ?: "GET"
-
-            val rawHeaderPairs = parseHeaderLines(reqLines.drop(1))
-            val innerHost = normalizeHostOnly(
-                rawHeaderPairs.firstOrNull { it.first.equals("Host", ignoreCase = true) }?.second.orEmpty()
-            )
-            if (isLocalNetworkProbeBlocked(innerHost, rawHeaderPairs, profile)) {
-                writeSimpleError(clientOut, 403, "Forbidden")
-                return
-            }
-            val contentLength = rawHeaderPairs
-                .firstOrNull { it.first.equals("Content-Length", ignoreCase = true) }
-                ?.second?.toLongOrNull() ?: 0L
-            val isChunkedReq = rawHeaderPairs.any {
-                it.first.equals("Transfer-Encoding", ignoreCase = true) &&
-                    it.second.contains("chunked", ignoreCase = true)
-            }
-            val isUpgradeReq = rawHeaderPairs.any {
-                it.first.equals("Upgrade", ignoreCase = true)
-            }
-
-            val sanitizedHeaders = sanitizeHttpHeaders(rawHeaderPairs, profile)
-            val rebuiltReq = buildString {
-                append(reqLines[0]).append("\r\n")
-                sanitizedHeaders.forEach { (k, v) ->
-                    append(k).append(": ").append(v).append("\r\n")
-                }
-                append("\r\n")
-            }
-            remoteOut.write(rebuiltReq.toByteArray(StandardCharsets.ISO_8859_1))
-
-            if (isChunkedReq) {
-                relayChunkedBody(clientIn, remoteOut)
-            } else if (contentLength > 0L) {
-                relayFixedLength(clientIn, remoteOut, contentLength)
-            }
-            remoteOut.flush()
-
-            // Read response(s) (skip informational 1xx except 101 Switching Protocols)
-            var closeAfter = false
+        try {
             while (true) {
-                val respHeaderBytes = readHeaderBlock(remoteIn) ?: return
+                val reqHeaderBytes = readHeaderBlock(clientIn) ?: break
+                val reqText = String(reqHeaderBytes, StandardCharsets.ISO_8859_1)
+                val reqLines = reqText.split("\r\n", "\n").filter { it.isNotEmpty() }
+                if (reqLines.isEmpty()) break
+
+                val latestProfile = activeProfile
+                if (hasCrossBrowserMismatch(initialProfile.browserId, latestProfile.browserId)) {
+                    break
+                }
+                val profile = latestProfile.takeIf { it.browserId == initialProfile.browserId || initialProfile.browserId.isBlank() }
+                    ?: initialProfile
+                val reqLineParts = reqLines[0].split(" ", limit = 3)
+                val method = reqLineParts.getOrNull(0)?.uppercase(Locale.US) ?: "GET"
+
+                val rawHeaderPairs = parseHeaderLines(reqLines.drop(1))
+                val innerHost = normalizeHostOnly(
+                    rawHeaderPairs.firstOrNull { it.first.equals("Host", ignoreCase = true) }?.second.orEmpty()
+                )
+                if (isLocalNetworkProbeBlocked(innerHost, rawHeaderPairs, profile)) {
+                    writeSimpleError(clientOut, 403, "Forbidden")
+                    return
+                }
+                val contentLength = rawHeaderPairs
+                    .firstOrNull { it.first.equals("Content-Length", ignoreCase = true) }
+                    ?.second?.toLongOrNull() ?: 0L
+                val isChunkedReq = rawHeaderPairs.any {
+                    it.first.equals("Transfer-Encoding", ignoreCase = true) &&
+                        it.second.contains("chunked", ignoreCase = true)
+                }
+                val isUpgradeReq = rawHeaderPairs.any {
+                    it.first.equals("Upgrade", ignoreCase = true)
+                }
+                val hasExpectContinue = rawHeaderPairs.any {
+                    it.first.equals("Expect", ignoreCase = true) &&
+                        it.second.contains("100-continue", ignoreCase = true)
+                }
+                if (hasExpectContinue) {
+                    clientOut.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
+                    clientOut.flush()
+                }
+
+                val maxBufferBytes = 4L * 1024L * 1024L
+                val bufferedBody: ByteArray? = when {
+                    isUpgradeReq -> null
+                    isChunkedReq -> readChunkedBodyBuffered(clientIn, maxBufferBytes)
+                    contentLength == 0L -> ByteArray(0)
+                    contentLength in 1L..maxBufferBytes -> readExactBytes(clientIn, contentLength.toInt())
+                    else -> null
+                }
+                val canRetry = bufferedBody != null
+                val requestPayloadForWire = buildString {
+                    append(reqLines[0]).append("\r\n")
+                    val sanitizedHeaders = sanitizeHttpHeaders(rawHeaderPairs, profile)
+                    sanitizedHeaders.forEach { (k, v) ->
+                        append(k).append(": ").append(v).append("\r\n")
+                    }
+                    append("\r\n")
+                }.toByteArray(StandardCharsets.ISO_8859_1)
+
+                var respHeaderBytes: ByteArray? = null
+                var sent1xxAlready = hasExpectContinue
+                val maxAttempts = if (canRetry) 2 else 1
+
+                for (attempt in 0 until maxAttempts) {
+                    if (activeRemote == null) {
+                        val reopened = openUpstreamTlsSocket(destHost, destPort, profile) ?: break
+                        activeRemote = reopened
+                        trackSocket(initialProfile.browserId, reopened)
+                        remoteIn = BufferedInputStream(reopened.getInputStream(), 32 * 1024)
+                        remoteOut = reopened.getOutputStream()
+                        requestsSentOnRemote = 0
+                    }
+
+                    val writeAndReadOutcome = runCatching {
+                        remoteOut.write(requestPayloadForWire)
+                        if (bufferedBody != null) {
+                            if (bufferedBody.isNotEmpty()) {
+                                remoteOut.write(bufferedBody)
+                            }
+                        } else if (isChunkedReq) {
+                            relayChunkedBody(clientIn, remoteOut)
+                        } else if (contentLength > 0L) {
+                            relayFixedLength(clientIn, remoteOut, contentLength)
+                        }
+                        remoteOut.flush()
+                        requestsSentOnRemote++
+
+                        var headerBlock: ByteArray? = null
+                        while (true) {
+                            val candidate = readHeaderBlock(remoteIn)
+                            if (candidate == null) {
+                                headerBlock = null
+                                break
+                            }
+                            val text = String(candidate, StandardCharsets.ISO_8859_1)
+                            val firstLine = text.lineSequence().firstOrNull().orEmpty()
+                            val code = firstLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 200
+                            if (code == 101 && isUpgradeReq) {
+                                headerBlock = candidate
+                                break
+                            }
+                            if (code in 100..199) {
+                                if (!(code == 100 && sent1xxAlready)) {
+                                    clientOut.write(candidate)
+                                    clientOut.flush()
+                                    if (code == 100) sent1xxAlready = true
+                                }
+                                continue
+                            }
+                            headerBlock = candidate
+                            break
+                        }
+                        headerBlock
+                    }
+
+                    val candidateHeaders = writeAndReadOutcome.getOrNull()
+                    if (candidateHeaders != null) {
+                        respHeaderBytes = candidateHeaders
+                        break
+                    }
+
+                    if (attempt + 1 < maxAttempts && canRetry) {
+                        val stale = activeRemote
+                        untrackSocket(initialProfile.browserId, stale)
+                        runCatching { stale.close() }
+                        activeRemote = null
+                        requestsSentOnRemote = 0
+                        continue
+                    }
+                    break
+                }
+
+                if (respHeaderBytes == null) {
+                    writeSimpleError(clientOut, 502, "Bad Gateway")
+                    return
+                }
+
                 val respText = String(respHeaderBytes, StandardCharsets.ISO_8859_1)
                 val respLines = respText.split("\r\n", "\n").filter { it.isNotEmpty() }
-                val statusLine = respLines.firstOrNull() ?: return
+                val statusLine = respLines.firstOrNull() ?: run {
+                    writeSimpleError(clientOut, 502, "Bad Gateway")
+                    return
+                }
                 val statusCode = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 200
 
                 if (statusCode == 101 && isUpgradeReq) {
@@ -331,11 +421,6 @@ class LocalHeaderSanitizerProxy(
                     clientOut.flush()
                     relayRawBidirectional(clientIn, clientOut, remoteIn, remoteOut)
                     return
-                }
-                if (statusCode in 100..199) {
-                    clientOut.write(respHeaderBytes)
-                    clientOut.flush()
-                    continue
                 }
 
                 val respHeaders = parseHeaderLines(respLines.drop(1))
@@ -356,8 +441,9 @@ class LocalHeaderSanitizerProxy(
                 val respLen = cleanRespHeaders.firstOrNull {
                     it.first.equals("Content-Length", ignoreCase = true)
                 }?.second?.toLongOrNull() ?: -1L
-                val noBody = method == "HEAD" || statusCode == 204 || statusCode == 304
+                val noBody = method == "HEAD" || statusCode in 100..199 || statusCode == 204 || statusCode == 205 || statusCode == 304
 
+                var closeAfter = false
                 if (!noBody) {
                     if (respChunked) {
                         relayChunkedBody(remoteIn, clientOut)
@@ -376,9 +462,13 @@ class LocalHeaderSanitizerProxy(
                 ) {
                     closeAfter = true
                 }
-                break
+                if (closeAfter) break
             }
-            if (closeAfter) break
+        } finally {
+            activeRemote?.let { sock ->
+                untrackSocket(initialProfile.browserId, sock)
+                runCatching { sock.close() }
+            }
         }
     }
 
@@ -808,6 +898,44 @@ class LocalHeaderSanitizerProxy(
         }
     }
 
+    private fun readChunkedBodyBuffered(input: InputStream, maxBytes: Long): ByteArray? {
+        val out = ByteArrayOutputStream(4096)
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val sizeLine = readLineAscii(input) ?: throw IOException("Truncated chunked header")
+            val sizeLineBytes = (sizeLine + "\r\n").toByteArray(StandardCharsets.ISO_8859_1)
+            total += sizeLineBytes.size
+            if (total > maxBytes) return null
+            out.write(sizeLineBytes)
+            val chunkSize = sizeLine.substringBefore(';').trim().toLongOrNull(16)
+                ?: throw IOException("Invalid chunk size")
+            if (chunkSize == 0L) {
+                while (true) {
+                    val trailer = readLineAscii(input) ?: break
+                    val trBytes = (trailer + "\r\n").toByteArray(StandardCharsets.ISO_8859_1)
+                    total += trBytes.size
+                    if (total > maxBytes) return null
+                    out.write(trBytes)
+                    if (trailer.isEmpty()) break
+                }
+                return out.toByteArray()
+            }
+            if (total + chunkSize > maxBytes) return null
+            var remaining = chunkSize
+            while (remaining > 0L) {
+                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                val n = input.read(buf, 0, toRead)
+                if (n <= 0) throw IOException("Truncated chunked payload")
+                out.write(buf, 0, n)
+                remaining -= n
+                total += n
+            }
+            val crlf = readLineAscii(input) ?: ""
+            out.write((crlf + "\r\n").toByteArray(StandardCharsets.ISO_8859_1))
+        }
+    }
+
     private fun relayUntilEof(input: InputStream, output: OutputStream) {
         val buf = ByteArray(32 * 1024)
         while (true) {
@@ -1001,14 +1129,97 @@ class LocalHeaderSanitizerProxy(
             latestBrowserId.isNotBlank() &&
             initialBrowserId != latestBrowserId
 
+        fun allowBlobInWorkerCsp(cspValue: String): String {
+            if (cspValue.isBlank()) return cspValue
+            val directives = cspValue.split(';')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (directives.isEmpty()) return cspValue
+
+            var hasWorkerSrc = false
+            var hasChildSrc = false
+
+            val updated = directives.map { dir ->
+                val tokens = dir.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                val name = tokens.firstOrNull()?.lowercase(Locale.US).orEmpty()
+                when (name) {
+                    "worker-src" -> {
+                        hasWorkerSrc = true
+                        if (tokens.drop(1).any { it.equals("blob:", ignoreCase = true) || it == "*" }) {
+                            dir
+                        } else if (tokens.drop(1).any { it.equals("'none'", ignoreCase = true) }) {
+                            "worker-src 'self' blob: https:"
+                        } else {
+                            "$dir blob:"
+                        }
+                    }
+                    "child-src" -> {
+                        hasChildSrc = true
+                        dir
+                    }
+                    else -> dir
+                }
+            }.toMutableList()
+
+            if (!hasWorkerSrc) {
+                if (hasChildSrc) {
+                    for (i in updated.indices) {
+                        val tokens = updated[i].split(Regex("\\s+")).filter { it.isNotEmpty() }
+                        if (tokens.firstOrNull()?.equals("child-src", ignoreCase = true) == true &&
+                            tokens.drop(1).none { it.equals("blob:", ignoreCase = true) || it == "*" }
+                        ) {
+                            updated[i] = if (tokens.drop(1).any { it.equals("'none'", ignoreCase = true) }) {
+                                "child-src 'self' blob: https:"
+                            } else {
+                                "${updated[i]} blob:"
+                            }
+                        }
+                    }
+                } else {
+                    val baseTokens = updated.firstOrNull {
+                        it.split(Regex("\\s+")).firstOrNull()?.equals("script-src", ignoreCase = true) == true
+                    }?.split(Regex("\\s+"))?.drop(1)
+                        ?: updated.firstOrNull {
+                            it.split(Regex("\\s+")).firstOrNull()?.equals("default-src", ignoreCase = true) == true
+                        }?.split(Regex("\\s+"))?.drop(1)
+
+                    if (baseTokens != null &&
+                        baseTokens.none { it.equals("blob:", ignoreCase = true) || it == "*" }
+                    ) {
+                        val cleanBase = baseTokens.filterNot {
+                            it.equals("'none'", ignoreCase = true) ||
+                                it.equals("'strict-dynamic'", ignoreCase = true) ||
+                                it.startsWith("'nonce-", ignoreCase = true) ||
+                                it.startsWith("'sha", ignoreCase = true)
+                        }.joinToString(" ")
+                        val synthesized = if (cleanBase.isNotBlank()) {
+                            "worker-src 'self' blob: $cleanBase"
+                        } else {
+                            "worker-src 'self' blob: https:"
+                        }
+                        updated.add(synthesized)
+                    }
+                }
+            }
+            return updated.joinToString("; ")
+        }
+
         fun sanitizeResponseHeaders(
             headers: List<Pair<String, String>>,
             profile: RequestSanitizerProfile
         ): List<Pair<String, String>> {
             if (!profile.shieldEnabled) return headers
-            return headers.filter { (name, _) ->
-                name.lowercase(Locale.US) !in LEAK_RESPONSE_HEADERS
+            val out = ArrayList<Pair<String, String>>(headers.size)
+            for ((name, value) in headers) {
+                val lower = name.lowercase(Locale.US)
+                if (lower in LEAK_RESPONSE_HEADERS) continue
+                if (lower == "content-security-policy") {
+                    out.add(name to allowBlobInWorkerCsp(value))
+                } else {
+                    out.add(name to value)
+                }
             }
+            return out
         }
 
         private fun normalizeHostOnly(hostOrAuthority: String): String {
@@ -1109,8 +1320,8 @@ class LocalHeaderSanitizerProxy(
                 // Always strip Android WebView package leak
                 if (lower == "x-requested-with") continue
 
-                // Hop-by-hop proxy headers should not leak upstream
-                if (lower == "proxy-connection" || lower == "proxy-authorization") continue
+                // Hop-by-hop / Expect proxy headers should not leak or stall upstream
+                if (lower == "proxy-connection" || lower == "proxy-authorization" || lower == "expect") continue
 
                 // Strip DNT/GPC, Google variation/identity headers, and carrier/forwarded IP leaks when Shield is active
                 if (profile.shieldEnabled && lower in LEAK_PRIVACY_HEADERS) continue

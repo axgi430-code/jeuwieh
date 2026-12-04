@@ -124,7 +124,7 @@ fun HomeQuickLaunchGrid(
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = "POPUP",
+                            text = "FiX",
                             style = MaterialTheme.typography.displaySmall,
                             color = MaterialTheme.colorScheme.onBackground
                         )

@@ -69,9 +69,9 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        const val ACTION_AUTOMATION_SIGNUP = "com.aistudio.popup.q4w8zn.ACTION_AUTOMATION_SIGNUP"
-        const val ACTION_AUTOMATION_OTP_READY = "com.aistudio.popup.q4w8zn.ACTION_AUTOMATION_OTP_READY"
-        const val ACTION_RETURN_FROM_TELEGRAM = "com.aistudio.popup.q4w8zn.ACTION_RETURN_FROM_TELEGRAM"
+        const val ACTION_AUTOMATION_SIGNUP = "com.aistudio.fix.m7k3px.ACTION_AUTOMATION_SIGNUP"
+        const val ACTION_AUTOMATION_OTP_READY = "com.aistudio.fix.m7k3px.ACTION_AUTOMATION_OTP_READY"
+        const val ACTION_RETURN_FROM_TELEGRAM = "com.aistudio.fix.m7k3px.ACTION_RETURN_FROM_TELEGRAM"
         const val EXTRA_AUTOMATION_URL = "extra_automation_url"
     }
 }

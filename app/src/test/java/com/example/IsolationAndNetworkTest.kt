@@ -84,7 +84,7 @@ class IsolationAndNetworkTest {
         val rawHeaders = listOf(
             "Host" to "browserleaks.com",
             "User-Agent" to "Mozilla/5.0 (Linux; Android 15; wv) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36",
-            "X-Requested-With" to "com.aistudio.popup.q4w8zn",
+            "X-Requested-With" to "com.aistudio.fix.m7k3px",
             "sec-ch-ua" to "\"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\"",
             "sec-ch-ua-mobile" to "?1",
             "sec-ch-ua-platform" to "\"Android\"",
@@ -244,7 +244,7 @@ class IsolationAndNetworkTest {
         val rawHeaders = listOf(
             "Host" to "example.com",
             "User-Agent" to "Mozilla/5.0 (Linux; Android 15; wv) AppleWebKit/537.36 Chrome/134.0.0.0 Mobile Safari/537.36",
-            "X-Requested-With" to "com.aistudio.popup.q4w8zn",
+            "X-Requested-With" to "com.aistudio.fix.m7k3px",
             "sec-ch-ua" to "\"Chromium\";v=\"134\"",
             "Accept" to "text/html,application/xhtml+xml,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
             "Accept-Language" to "en-US,en;q=0.9"

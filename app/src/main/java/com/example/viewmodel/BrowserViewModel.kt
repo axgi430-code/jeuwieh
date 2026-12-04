@@ -1855,7 +1855,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             if (cookies.isBlank()) {
                 _events.tryEmit(BrowserActionEvent.Message("No cookies found for this site"))
             } else {
-                copyToClipboard("PopUp Cookies", cookies)
+                copyToClipboard("FiX Cookies", cookies)
                 _events.tryEmit(BrowserActionEvent.Message("All cookies copied to clipboard"))
             }
         }

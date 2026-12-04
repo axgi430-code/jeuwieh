@@ -400,4 +400,40 @@ class BrowserCoreUnitTest {
         assertTrue(geoNode.countryDisplay.contains("Germany"))
         assertTrue(geoNode.shortCountryDisplay.contains("DE"))
     }
+
+    @Test
+    fun xLoginCompatibility_preservesBlobWorkersInCspAndBuffersModuleWorkerMessages() {
+        val strictCspWithWorker = "default-src 'self'; script-src 'self' https://abs.twimg.com; worker-src 'self' https://abs.twimg.com"
+        val updatedWithWorker = com.example.browser.LocalHeaderSanitizerProxy.allowBlobInWorkerCsp(strictCspWithWorker)
+        assertTrue(updatedWithWorker.contains("worker-src 'self' https://abs.twimg.com blob:"))
+
+        val strictCspScriptOnly = "default-src 'self'; script-src 'nonce-abc123' 'strict-dynamic' https://abs.twimg.com"
+        val updatedScriptOnly = com.example.browser.LocalHeaderSanitizerProxy.allowBlobInWorkerCsp(strictCspScriptOnly)
+        assertTrue(updatedScriptOnly.contains("worker-src 'self' blob: https://abs.twimg.com"))
+
+        val profile = com.example.browser.RequestSanitizerProfile(
+            browserId = "b_xcom",
+            shieldEnabled = true,
+            userAgent = PrivacyFingerprintShield.MASKED_DEFAULT_UA
+        )
+        val respHeaders = com.example.browser.LocalHeaderSanitizerProxy.sanitizeResponseHeaders(
+            listOf(
+                "Content-Security-Policy" to strictCspScriptOnly,
+                "Alt-Svc" to "h3=\":443\"",
+                "Content-Type" to "text/html"
+            ),
+            profile
+        )
+        val cspOut = respHeaders.firstOrNull { it.first == "Content-Security-Policy" }?.second.orEmpty()
+        assertTrue(cspOut.contains("blob:"))
+        assertTrue(respHeaders.none { it.first.equals("Alt-Svc", ignoreCase = true) })
+
+        val shieldScript = PrivacyFingerprintShield.buildDocumentStartScript(
+            userAgentString = PrivacyFingerprintShield.MASKED_DEFAULT_UA,
+            identitySeed = 12345L
+        )
+        assertTrue(shieldScript.contains("crossOriginFrames"))
+        assertTrue(shieldScript.contains("if (!new.target && !(this instanceof WrappedDate))"))
+        assertTrue(shieldScript.contains("self.dispatchEvent(new MessageEvent(\"message\""))
+    }
 }

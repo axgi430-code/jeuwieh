@@ -85,7 +85,7 @@ fun AboutDrawerSheet(
                 }
                 Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("POPUP", style = MaterialTheme.typography.headlineSmall)
+                    Text("FiX", style = MaterialTheme.typography.headlineSmall)
                     Text(
                         text = "Version 1.0.0",
                         style = MaterialTheme.typography.bodySmall,
@@ -189,7 +189,7 @@ fun AboutDrawerSheet(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "PopUp Engine",
+                        text = "FiX Engine",
                         style = MaterialTheme.typography.labelLarge
                     )
                 }

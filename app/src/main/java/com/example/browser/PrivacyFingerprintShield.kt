@@ -2322,7 +2322,7 @@ object PrivacyFingerprintShield {
                           };
 
                           const WrappedDate = function Date(a, b, c, d, e, f, g) {
-                            if (!(this instanceof WrappedDate)) {
+                            if (!new.target && !(this instanceof WrappedDate)) {
                               return new OrigDate().toString();
                             }
                             if (arguments.length >= 2) {
@@ -3469,12 +3469,17 @@ $fidelityWindowScript
 $advancedWindowScript
 
                     // Close synchronous about:blank / srcdoc / dynamic iframe / window.open / innerHTML fingerprint cross-checks
+                    const crossOriginFrames = typeof win.WeakSet === 'function' ? new win.WeakSet() : null;
                     const shieldIframeWin = function(cw) {
-                      if (!cw) return;
+                      if (!cw || (crossOriginFrames && crossOriginFrames.has(cw))) return;
                       try {
                         void cw.location.href;
                         applyShieldToWindow(cw);
-                      } catch (_) {}
+                      } catch (_) {
+                        if (crossOriginFrames) {
+                          try { crossOriginFrames.add(cw); } catch (_) {}
+                        }
+                      }
                     };
                     const shieldChildFrames = function(targetWin) {
                       if (!targetWin) return;

@@ -1115,11 +1115,20 @@ object AdvancedAntiDetectShield {
                   if (absUrl.startsWith('http://') || absUrl.startsWith('https://')) {
                     const absJson = JSON.stringify(absUrl);
                     const isMod = options && String(options.type || '').toLowerCase() === 'module';
-                    const loaderLine = isMod
-                      ? ('import(' + absJson + ');')
+                    const loaderCode = isMod
+                      ? ('(function(){\n' +
+                          '  const q = []; let ready = false;\n' +
+                          '  const buf = function(e){ if (!ready) q.push(e); };\n' +
+                          '  self.addEventListener("message", buf);\n' +
+                          '  import(' + absJson + ').then(function(){\n' +
+                          '    ready = true; self.removeEventListener("message", buf);\n' +
+                          '    for (let i = 0; i < q.length; i++) { self.dispatchEvent(new MessageEvent("message", { data: q[i].data, ports: q[i].ports })); }\n' +
+                          '    q.length = 0;\n' +
+                          '  }).catch(function(err){ setTimeout(function(){ throw err; }, 0); });\n' +
+                          '})();')
                       : ('importScripts(' + absJson + ');');
                     const wrapperCode = 'self.__blastWorkerBaseUrl = ' + absJson + ';\n' +
-                      workerShieldPreamble + '\n' + loaderLine;
+                      workerShieldPreamble + '\n' + loaderCode;
                     const patchedBlob = new OrigBlob([wrapperCode], { type: 'application/javascript' });
                     return win.URL.createObjectURL(patchedBlob);
                   }
