@@ -315,24 +315,34 @@ class LocalHeaderSanitizerProxy(
                 val statusLine = respLines.firstOrNull() ?: return
                 val statusCode = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 200
 
-                clientOut.write(respHeaderBytes)
-
                 if (statusCode == 101 && isUpgradeReq) {
+                    clientOut.write(respHeaderBytes)
                     clientOut.flush()
                     relayRawBidirectional(clientIn, clientOut, remoteIn, remoteOut)
                     return
                 }
                 if (statusCode in 100..199) {
+                    clientOut.write(respHeaderBytes)
                     clientOut.flush()
                     continue
                 }
 
                 val respHeaders = parseHeaderLines(respLines.drop(1))
-                val respChunked = respHeaders.any {
+                val cleanRespHeaders = sanitizeResponseHeaders(respHeaders, profile)
+                val rebuiltResp = buildString {
+                    append(statusLine).append("\r\n")
+                    cleanRespHeaders.forEach { (k, v) ->
+                        append(k).append(": ").append(v).append("\r\n")
+                    }
+                    append("\r\n")
+                }
+                clientOut.write(rebuiltResp.toByteArray(StandardCharsets.ISO_8859_1))
+
+                val respChunked = cleanRespHeaders.any {
                     it.first.equals("Transfer-Encoding", ignoreCase = true) &&
                         it.second.contains("chunked", ignoreCase = true)
                 }
-                val respLen = respHeaders.firstOrNull {
+                val respLen = cleanRespHeaders.firstOrNull {
                     it.first.equals("Content-Length", ignoreCase = true)
                 }?.second?.toLongOrNull() ?: -1L
                 val noBody = method == "HEAD" || statusCode == 204 || statusCode == 304
@@ -349,7 +359,7 @@ class LocalHeaderSanitizerProxy(
                 }
                 clientOut.flush()
 
-                val connHdr = respHeaders.firstOrNull { it.first.equals("Connection", ignoreCase = true) }?.second.orEmpty()
+                val connHdr = cleanRespHeaders.firstOrNull { it.first.equals("Connection", ignoreCase = true) }?.second.orEmpty()
                 if (connHdr.contains("close", ignoreCase = true) ||
                     hasCrossBrowserMismatch(initialProfile.browserId, activeProfile.browserId)
                 ) {
@@ -444,7 +454,37 @@ class LocalHeaderSanitizerProxy(
             }
             remoteOut.flush()
 
-            pipeStream(remote.getInputStream(), clientOut)
+            val remoteIn = BufferedInputStream(remote.getInputStream(), 32 * 1024)
+            while (true) {
+                val respHeaderBytes = readHeaderBlock(remoteIn) ?: return
+                val respText = String(respHeaderBytes, StandardCharsets.ISO_8859_1)
+                val respLines = respText.split("\r\n", "\n").filter { it.isNotEmpty() }
+                val statusLine = respLines.firstOrNull() ?: return
+                val statusCode = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 200
+                if (statusCode == 101) {
+                    clientOut.write(respHeaderBytes)
+                    clientOut.flush()
+                    relayRawBidirectional(clientIn, clientOut, remoteIn, remoteOut)
+                    return
+                }
+                if (statusCode in 100..199) {
+                    clientOut.write(respHeaderBytes)
+                    clientOut.flush()
+                    continue
+                }
+                val cleanRespHeaders = sanitizeResponseHeaders(parseHeaderLines(respLines.drop(1)), profile)
+                val rebuiltResp = buildString {
+                    append(statusLine).append("\r\n")
+                    cleanRespHeaders.forEach { (k, v) ->
+                        append(k).append(": ").append(v).append("\r\n")
+                    }
+                    append("\r\n")
+                }
+                clientOut.write(rebuiltResp.toByteArray(StandardCharsets.ISO_8859_1))
+                clientOut.flush()
+                break
+            }
+            pipeStream(remoteIn, clientOut)
         }
     }
 
@@ -858,6 +898,34 @@ class LocalHeaderSanitizerProxy(
             "x-client-data"
         )
 
+        private val CLIENT_HINT_PROBE_HEADERS = setOf(
+            "device-memory",
+            "dpr",
+            "viewport-width",
+            "width",
+            "save-data",
+            "downlink",
+            "ect",
+            "rtt",
+            "sec-ch-dpr",
+            "sec-ch-viewport-width",
+            "sec-ch-viewport-height",
+            "sec-ch-prefers-color-scheme",
+            "sec-ch-prefers-reduced-motion",
+            "sec-ch-prefers-reduced-transparency",
+            "x-purpose",
+            "x-moz"
+        )
+
+        private val LEAK_RESPONSE_HEADERS = setOf(
+            "alt-svc",
+            "nel",
+            "report-to",
+            "reporting-endpoints",
+            "accept-ch",
+            "critical-ch"
+        )
+
         private val CHROMIUM_HEADER_ORDER = listOf(
             "host",
             "connection",
@@ -911,6 +979,40 @@ class LocalHeaderSanitizerProxy(
             latestBrowserId.isNotBlank() &&
             initialBrowserId != latestBrowserId
 
+        fun sanitizeResponseHeaders(
+            headers: List<Pair<String, String>>,
+            profile: RequestSanitizerProfile
+        ): List<Pair<String, String>> {
+            if (!profile.shieldEnabled) return headers
+            return headers.filter { (name, _) ->
+                name.lowercase(Locale.US) !in LEAK_RESPONSE_HEADERS
+            }
+        }
+
+        private fun normalizeHostOnly(hostOrAuthority: String): String {
+            val trimmed = hostOrAuthority.trim().lowercase(Locale.US)
+            if (trimmed.startsWith("[")) {
+                val endBracket = trimmed.indexOf(']')
+                if (endBracket > 0) return trimmed.substring(1, endBracket)
+            }
+            return trimmed.substringBefore(':')
+        }
+
+        fun sanitizeReferer(referer: String, hostHeader: String): String {
+            val refUrl = runCatching { URL(referer) }.getOrNull() ?: return referer
+            val refHost = refUrl.host.lowercase(Locale.US)
+            val destHost = normalizeHostOnly(hostHeader)
+            if (refHost.isBlank() || destHost.isBlank() || refHost == destHost) {
+                return referer
+            }
+            val authority = if (refUrl.port > 0 && refUrl.port != refUrl.defaultPort) {
+                "${refUrl.host}:${refUrl.port}"
+            } else {
+                refUrl.host
+            }
+            return "${refUrl.protocol}://$authority/"
+        }
+
         fun sanitizeHttpHeaders(
             headers: List<Pair<String, String>>,
             profile: RequestSanitizerProfile
@@ -919,6 +1021,7 @@ class LocalHeaderSanitizerProxy(
             var hasAcceptLanguage = false
             var hasUserAgent = false
             val isChromium = !profile.isAppleSafari && !profile.isFirefox
+            val hostHeader = headers.firstOrNull { it.first.equals("Host", ignoreCase = true) }?.second.orEmpty()
             val hasExplicitChOverrides = profile.shieldEnabled && isChromium && profile.clientHintOverrides.isNotEmpty()
             val chOverrideByLower = if (hasExplicitChOverrides) {
                 profile.clientHintOverrides.entries.associate { it.key.lowercase(Locale.US) to it.value }
@@ -939,6 +1042,9 @@ class LocalHeaderSanitizerProxy(
                 // Strip DNT/GPC, Google variation/identity headers, and carrier/forwarded IP leaks when Shield is active
                 if (profile.shieldEnabled && lower in LEAK_PRIVACY_HEADERS) continue
 
+                // Strip hardware/network probe hints requested via Accept-CH when Shield is active
+                if (profile.shieldEnabled && lower in CLIENT_HINT_PROBE_HEADERS) continue
+
                 // Strip Chromium Client Hints on non-Chromium browsers (iOS Safari / Firefox)
                 if (!isChromium && lower in CHROMIUM_CLIENT_HINT_HEADERS) {
                     continue
@@ -956,7 +1062,7 @@ class LocalHeaderSanitizerProxy(
 
                 // Safari iOS WebKit header normalization
                 if (profile.isAppleSafari) {
-                    if (lower == "sec-fetch-user" || lower == "upgrade-insecure-requests") continue
+                    if (lower == "sec-fetch-user" || lower == "upgrade-insecure-requests" || lower == "priority") continue
                     if (lower == "accept-encoding") {
                         result.add(rawName to "gzip, deflate, br")
                         continue
@@ -981,6 +1087,11 @@ class LocalHeaderSanitizerProxy(
                         .joinToString(", ")
                         .ifBlank { "gzip, deflate, br" }
                     result.add(rawName to cleanedEnc)
+                    continue
+                }
+
+                if (profile.shieldEnabled && lower == "referer") {
+                    result.add(rawName to sanitizeReferer(rawValue, hostHeader))
                     continue
                 }
 

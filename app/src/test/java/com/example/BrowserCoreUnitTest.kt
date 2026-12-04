@@ -156,6 +156,43 @@ class BrowserCoreUnitTest {
         assertTrue(deScript.contains("PerformanceEntry"))
         assertTrue(deScript.contains("isExtended"))
         assertTrue(deScript.contains("'keyboard', 'managed', 'devicePosture'"))
+        assertTrue(deScript.contains("adjustRangeFontDomRect"))
+        assertTrue(deScript.contains("wrapCanvasDrawText('fillText')"))
+        assertTrue(deScript.contains("wrapCanvasDrawText('strokeText')"))
+        assertTrue(deScript.contains("nextHopProtocol"))
+        assertTrue(deScript.contains("getSupportedConstraints"))
+        assertTrue(deScript.contains("voiceschanged"))
+        assertTrue(deScript.contains("shieldChildFrames"))
+        assertTrue(deScript.contains("insertAdjacentHTML"))
+        assertTrue(deScript.contains("spoofPersisted"))
+        assertTrue(deScript.contains("type: connTypeStr"))
+
+        val winDesktopScript = PrivacyFingerprintShield.buildDocumentStartScript(
+            userAgentString = winUa,
+            identitySeed = 333L
+        )
+        assertTrue(!winDesktopScript.contains("type: connTypeStr"))
+        assertTrue(!winDesktopScript.contains("ontypechange:"))
+
+        val winWorkerScript = com.example.browser.AdvancedAntiDetectShield.buildWorkerPreambleScript(
+            spec = winSpec,
+            identitySeed = 333L,
+            timezoneId = "America/New_York",
+            tzOffsetMin = 240,
+            targetLocale = "en-US"
+        )
+        assertTrue(winWorkerScript.contains("wEstimateFn"))
+        assertTrue(winWorkerScript.contains("persisted"))
+        assertTrue(!winWorkerScript.contains("ontypechange:"))
+
+        val mobWorkerScript = com.example.browser.AdvancedAntiDetectShield.buildWorkerPreambleScript(
+            spec = androidSpecA,
+            identitySeed = 111L,
+            timezoneId = "Asia/Dhaka",
+            tzOffsetMin = -360,
+            targetLocale = "en-US"
+        )
+        assertTrue(mobWorkerScript.contains("ontypechange:"))
 
         val random1 = UserAgentProvider.pickRandomMobileProfile(excludeModelCode = "SM-S938B")
         assertTrue(random1.modelCode != "SM-S938B")
@@ -171,7 +208,7 @@ class BrowserCoreUnitTest {
             acceptLanguage = "en-US,en;q=0.9"
         )
         val rawHeaders = listOf(
-            "Host" to "example.com",
+            "Host" to "tracker.example.net",
             "X-Requested-With" to "com.example",
             "X-Client-Data" to "CIW2yQEIpbbJAQ==",
             "X-Chrome-Connected" to "source=Chrome",
@@ -179,9 +216,16 @@ class BrowserCoreUnitTest {
             "Sec-GPC" to "1",
             "X-Forwarded-For" to "203.0.113.9",
             "Via" to "1.1 proxy",
+            "Device-Memory" to "8",
+            "DPR" to "2.75",
+            "Viewport-Width" to "412",
+            "Save-Data" to "on",
+            "Sec-CH-DPR" to "2.75",
+            "Referer" to "https://origin.example.com/private/account?token=secret99",
             "Accept" to "text/html"
         )
         val sanitized = com.example.browser.LocalHeaderSanitizerProxy.sanitizeHttpHeaders(rawHeaders, profile)
+        val headerMap = sanitized.toMap()
         val lowerNames = sanitized.map { it.first.lowercase() }.toSet()
         assertTrue("host" in lowerNames)
         assertTrue("accept" in lowerNames)
@@ -192,6 +236,43 @@ class BrowserCoreUnitTest {
         assertTrue("sec-gpc" !in lowerNames)
         assertTrue("x-forwarded-for" !in lowerNames)
         assertTrue("via" !in lowerNames)
+        assertTrue("device-memory" !in lowerNames)
+        assertTrue("dpr" !in lowerNames)
+        assertTrue("viewport-width" !in lowerNames)
+        assertTrue("save-data" !in lowerNames)
+        assertTrue("sec-ch-dpr" !in lowerNames)
+        assertEquals("https://origin.example.com/", headerMap["Referer"])
+
+        val sameOriginSanitized = com.example.browser.LocalHeaderSanitizerProxy.sanitizeHttpHeaders(
+            listOf(
+                "Host" to "origin.example.com",
+                "Referer" to "https://origin.example.com/feed/items"
+            ),
+            profile
+        ).toMap()
+        assertEquals("https://origin.example.com/feed/items", sameOriginSanitized["Referer"])
+
+        val respHeaders = listOf(
+            "Content-Type" to "text/html; charset=utf-8",
+            "Alt-Svc" to "h3=\":443\"; ma=86400",
+            "NEL" to "{\"report_to\":\"default\"}",
+            "Report-To" to "{\"group\":\"default\"}",
+            "Reporting-Endpoints" to "default=\"https://example.com/r\"",
+            "Accept-CH" to "Device-Memory, DPR, Sec-CH-UA-Model",
+            "Critical-CH" to "Sec-CH-UA-Model",
+            "Set-Cookie" to "a=1; Path=/",
+            "Set-Cookie" to "b=2; Path=/"
+        )
+        val cleanResp = com.example.browser.LocalHeaderSanitizerProxy.sanitizeResponseHeaders(respHeaders, profile)
+        val cleanRespLower = cleanResp.map { it.first.lowercase() }
+        assertTrue("content-type" in cleanRespLower)
+        assertEquals(2, cleanResp.count { it.first.equals("Set-Cookie", ignoreCase = true) })
+        assertTrue("alt-svc" !in cleanRespLower)
+        assertTrue("nel" !in cleanRespLower)
+        assertTrue("report-to" !in cleanRespLower)
+        assertTrue("reporting-endpoints" !in cleanRespLower)
+        assertTrue("accept-ch" !in cleanRespLower)
+        assertTrue("critical-ch" !in cleanRespLower)
     }
 
     @Test

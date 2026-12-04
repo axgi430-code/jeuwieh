@@ -107,7 +107,8 @@ object ProxyManager {
         port: Int,
         executor: Executor,
         onApplied: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        protocol: TunnelProtocol = TunnelProtocol.HTTP
     ) {
         if (!isSupported()) {
             onError("Proxy override not supported")
@@ -119,7 +120,11 @@ object ProxyManager {
         }
         runOnMain {
             runCatching {
-                val proxyUrl = "$host:$port"
+                val proxyUrl = when (protocol) {
+                    TunnelProtocol.SOCKS5 -> "socks5://$host:$port"
+                    TunnelProtocol.HTTPS -> "https://$host:$port"
+                    TunnelProtocol.HTTP -> "$host:$port"
+                }
                 val config = ProxyConfig.Builder()
                     .addProxyRule(proxyUrl)
                     .build()

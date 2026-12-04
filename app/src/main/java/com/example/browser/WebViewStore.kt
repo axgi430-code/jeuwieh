@@ -14,6 +14,7 @@ import android.os.Looper
 import android.os.Message
 import android.provider.MediaStore
 import android.util.Base64
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
@@ -295,7 +296,11 @@ class WebViewStore(private val appContext: Context) {
                 displayZoomControls = false
                 setSupportMultipleWindows(true)
                 javaScriptCanOpenWindowsAutomatically = true
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                mixedContentMode = if (privacyShieldEnabled) {
+                    WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                } else {
+                    WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                }
                 mediaPlaybackRequiresUserGesture = false
                 allowFileAccess = false
                 allowContentAccess = false
@@ -306,6 +311,15 @@ class WebViewStore(private val appContext: Context) {
                 setGeolocationEnabled(false)
                 @Suppress("DEPRECATION")
                 saveFormData = false
+                @Suppress("DEPRECATION")
+                savePassword = false
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                importantForAutofill = if (privacyShieldEnabled) {
+                    View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+                } else {
+                    View.IMPORTANT_FOR_AUTOFILL_AUTO
+                }
             }
         }
 
@@ -595,6 +609,22 @@ class WebViewStore(private val appContext: Context) {
             settings.setGeolocationEnabled(false)
             settings.allowFileAccess = false
             settings.allowContentAccess = false
+            settings.mixedContentMode = if (privacyShieldEnabled) {
+                WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            } else {
+                WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            }
+            @Suppress("DEPRECATION")
+            settings.saveFormData = false
+            @Suppress("DEPRECATION")
+            settings.savePassword = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                holder.webView.importantForAutofill = if (privacyShieldEnabled) {
+                    View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+                } else {
+                    View.IMPORTANT_FOR_AUTOFILL_AUTO
+                }
+            }
 
             if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
                 runCatching {
@@ -1043,12 +1073,21 @@ class WebViewStore(private val appContext: Context) {
                         allowFileAccessFromFileURLs = false
                         @Suppress("DEPRECATION")
                         allowUniversalAccessFromFileURLs = false
+                        val shieldOn = holder?.lastShieldEnabled ?: privacyShieldEnabled
+                        mixedContentMode = if (shieldOn) {
+                            WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        } else {
+                            WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                        }
+                        @Suppress("DEPRECATION")
+                        saveFormData = false
+                        @Suppress("DEPRECATION")
+                        savePassword = false
                         if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
                             runCatching {
                                 WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet())
                             }
                         }
-                        val shieldOn = holder?.lastShieldEnabled ?: privacyShieldEnabled
                         if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
                             runCatching {
                                 WebSettingsCompat.setSafeBrowsingEnabled(this, !shieldOn)
@@ -1228,7 +1267,8 @@ class WebViewStore(private val appContext: Context) {
                     conn.connectTimeout = 20000
                     conn.readTimeout = 45000
                     conn.requestMethod = "GET"
-                    if (userAgent.isNotBlank()) conn.setRequestProperty("User-Agent", userAgent)
+                    val safeUa = userAgent.ifBlank { PrivacyFingerprintShield.MASKED_DEFAULT_UA }
+                    conn.setRequestProperty("User-Agent", safeUa)
                     if (acceptLanguage.isNotBlank()) conn.setRequestProperty("Accept-Language", acceptLanguage)
                     val hopCookies = if (redirectCount == 0 && initialCookies.isNotBlank()) {
                         initialCookies

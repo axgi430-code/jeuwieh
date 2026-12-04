@@ -1062,6 +1062,30 @@ object AndroidDeviceFidelity {
                 if (!proto || !proto.measureText) return;
                 const prevMeasure = proto.measureText;
                 let inCanvasFontMeasure = false;
+                const swapForeignFontCss = function(rawFontCss) {
+                  const cls = classifyFontCss(rawFontCss);
+                  if (cls.kind !== 'FOREIGN') return null;
+                  const sizePrefixMatch = String(rawFontCss || '').match(/^(.*?\b\d+(?:\.\d+)?(?:px|pt|em|rem|%)(?:\s*\/\s*\S+)?)\s+/i);
+                  const prefix = sizePrefixMatch ? sizePrefixMatch[1] : '16px';
+                  return prefix + ' ' + cls.fallback;
+                };
+                const wrapCanvasDrawText = function(methodName) {
+                  if (typeof proto[methodName] !== 'function') return;
+                  const origDraw = proto[methodName];
+                  proto[methodName] = markNative(function() {
+                    const swapped = swapForeignFontCss(this.font);
+                    if (!swapped) return origDraw.apply(this, arguments);
+                    const savedFont = this.font;
+                    try {
+                      this.font = swapped;
+                      return origDraw.apply(this, arguments);
+                    } finally {
+                      try { this.font = savedFont; } catch (_) {}
+                    }
+                  }, methodName);
+                };
+                wrapCanvasDrawText('fillText');
+                wrapCanvasDrawText('strokeText');
                 const applyTextMetricsScale = function(m, wScale, hScale) {
                   if (!m) return;
                   try {
@@ -1231,6 +1255,51 @@ object AndroidDeviceFidelity {
                     try {
                       el.style.fontFamily = cls.fallback;
                       baseRect = el.getBoundingClientRect();
+                      forcedKey = cls.fallback;
+                    } catch (_) {
+                      baseRect = rect;
+                      forcedKey = cls.fallback;
+                    } finally {
+                      try { el.style.fontFamily = savedFf; } catch (__) {}
+                    }
+                  }
+                  const targetW = scaleFontProbeDimension(el, eff, cls, baseRect.width, true, forcedKey);
+                  const targetH = scaleFontProbeDimension(el, eff, cls, baseRect.height, false, forcedKey);
+                  if (targetW === rect.width && targetH === rect.height && cls.kind !== 'FOREIGN') {
+                    return null;
+                  }
+                  return new DomRectCtor(baseRect.left, baseRect.top, targetW, targetH);
+                } catch (_) {
+                  return null;
+                } finally {
+                  inDomFontProbe = false;
+                }
+              };
+
+              adjustRangeFontDomRect = function(range, rect) {
+                if (!range || !rect || rect.width <= 0 || rect.height <= 0 || inDomFontProbe) return null;
+                const sc = range.commonAncestorContainer;
+                const el = sc ? (sc.nodeType === 1 ? sc : sc.parentElement) : null;
+                if (!el || !el.children || el.children.length > 0) return null;
+                const inlineFfPre = el.style ? el.style.fontFamily : '';
+                const tagPre = el.tagName ? String(el.tagName).toUpperCase() : '';
+                if (!FONT_PROBE_TAGS[tagPre] && !inlineFfPre) return null;
+                const rangeTxt = (range.toString ? String(range.toString()).trim() : '') || (el.textContent ? String(el.textContent).trim() : '');
+                if (!rangeTxt || rangeTxt.length > 256) return null;
+                const eff = readEffectiveFontFamily(el);
+                if (!isUnicodeOrFontProbeLeaf(el, eff)) return null;
+                inDomFontProbe = true;
+                try {
+                  const cls = eff.ff
+                    ? classifyFontCss(eff.ff)
+                    : { kind: 'PASSTHROUGH', font: '', fallback: 'sans-serif' };
+                  let baseRect = rect;
+                  let forcedKey = '';
+                  if (cls.kind === 'FOREIGN' && el.style) {
+                    const savedFf = el.style.fontFamily;
+                    try {
+                      el.style.fontFamily = cls.fallback;
+                      baseRect = range.getBoundingClientRect();
                       forcedKey = cls.fallback;
                     } catch (_) {
                       baseRect = rect;

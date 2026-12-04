@@ -1365,14 +1365,14 @@ object PrivacyFingerprintShield {
                           def(navProto, 'cpuPerformance', () => ${spec.cpuPerformanceTier});
                         }
                         def(navProto, 'connection', () => ({
-                          type: '${if (spec.canvasPixelSeed % 3 == 0) "wifi" else "cellular"}',
+                          ${if (spec.isMobile) "type: '${if (spec.canvasPixelSeed % 3 == 0) "wifi" else "cellular"}'," else ""}
                           effectiveType: '4g',
                           rtt: ${spec.netRttMs},
                           downlink: $downlinkStr,
                           downlinkMax: 100,
                           saveData: false,
                           onchange: null,
-                          ontypechange: null,
+                          ${if (spec.isMobile) "ontypechange: null," else ""}
                           addEventListener: markNative(function() {}, 'addEventListener'),
                           removeEventListener: markNative(function() {}, 'removeEventListener')
                         }));
@@ -1886,14 +1886,15 @@ object PrivacyFingerprintShield {
                     }
 
                     // Original ROM storage quota matching selected device capacity with per-browser unique usage
-                    if (win.navigator && win.navigator.storage && typeof win.navigator.storage.estimate === 'function') {
+                    if (win.navigator && win.navigator.storage) {
+                      const P = win.Promise || Promise;
                       const romBytes = ${spec.romGb} * 1073741824;
                       const quotaBytes = Math.round(romBytes * 0.72);
                       const usagePct = 0.018 + ((${spec.canvasPixelSeed} % 79) / 1000.0);
                       const usageBytes = Math.round(romBytes * usagePct);
                       const idbRatio = 0.25 + ((${spec.canvasDeltaR} % 30) / 100.0);
-                      win.navigator.storage.estimate = markNative(function() {
-                        return (win.Promise || Promise).resolve({
+                      const spoofEstimate = markNative(function() {
+                        return P.resolve({
                           quota: quotaBytes,
                           usage: usageBytes,
                           usageDetails: {
@@ -1902,6 +1903,21 @@ object PrivacyFingerprintShield {
                           }
                         });
                       }, 'estimate');
+                      const spoofPersisted = markNative(function() { return P.resolve(false); }, 'persisted');
+                      const spoofPersist = markNative(function() { return P.resolve(false); }, 'persist');
+                      const storageProto = (typeof win.StorageManager !== 'undefined' && win.StorageManager.prototype)
+                        ? win.StorageManager.prototype
+                        : Object.getPrototypeOf(win.navigator.storage);
+                      const patchStorageObj = function(target) {
+                        if (!target) return;
+                        try {
+                          if ('estimate' in target) target.estimate = spoofEstimate;
+                          if ('persisted' in target) target.persisted = spoofPersisted;
+                          if ('persist' in target) target.persist = spoofPersist;
+                        } catch (_) {}
+                      };
+                      patchStorageObj(storageProto);
+                      patchStorageObj(win.navigator.storage);
                     }
 
                     // Timezone & locale spoofing matched to active IP with true ICU DST transitions
@@ -2287,6 +2303,23 @@ object PrivacyFingerprintShield {
                             { deviceId: '${spec.speakerId}', kind: 'audiooutput', label: '', groupId: '${spec.mediaGroupId}', toJSON: function() { return this; } }
                           ]);
                         }, 'enumerateDevices');
+                      }
+                      if (typeof md.getSupportedConstraints === 'function') {
+                        const spoofConstraints = ${when {
+                            isAppleSafari -> "{ aspectRatio: true, deviceId: true, echoCancellation: true, facingMode: true, frameRate: true, groupId: true, height: true, sampleRate: true, sampleSize: true, volume: true, width: true }"
+                            isFirefox -> "{ autoGainControl: true, channelCount: true, deviceId: true, echoCancellation: true, facingMode: true, frameRate: true, groupId: true, height: true, mediaSource: true, noiseSuppression: true, viewportHeight: true, viewportOffsetX: true, viewportOffsetY: true, viewportWidth: true, width: true }"
+                            else -> "{ aspectRatio: true, autoGainControl: true, channelCount: true, deviceId: true, displaySurface: true, echoCancellation: true, facingMode: true, frameRate: true, groupId: true, height: true, latency: true, noiseSuppression: true, resizeMode: true, sampleRate: true, sampleSize: true, suppressLocalAudioPlayback: true, width: true }"
+                        }};
+                        const fnSupported = markNative(function() {
+                          return Object.assign({}, spoofConstraints);
+                        }, 'getSupportedConstraints');
+                        try {
+                          const mdProto = Object.getPrototypeOf(md);
+                          if (mdProto && 'getSupportedConstraints' in mdProto) {
+                            Object.defineProperty(mdProto, 'getSupportedConstraints', { value: fnSupported, configurable: true });
+                          }
+                        } catch (_) {}
+                        md.getSupportedConstraints = fnSupported;
                       }
                       if (typeof md.getUserMedia === 'function') {
                         md.getUserMedia = markNative(function() {
@@ -2782,6 +2815,7 @@ object PrivacyFingerprintShield {
                       }
                     };
                     let adjustFontDomRect = null;
+                    let adjustRangeFontDomRect = null;
                     if (typeof win.Element !== 'undefined' && win.Element.prototype.getBoundingClientRect) {
                       const origElRect = win.Element.prototype.getBoundingClientRect;
                       win.Element.prototype.getBoundingClientRect = markNative(function() {
@@ -2816,7 +2850,12 @@ object PrivacyFingerprintShield {
                     if (typeof win.Range !== 'undefined' && win.Range.prototype.getBoundingClientRect) {
                       const origRangeRect = win.Range.prototype.getBoundingClientRect;
                       win.Range.prototype.getBoundingClientRect = markNative(function() {
-                        return jitterDomRect(origRangeRect.apply(this, arguments), false);
+                        const rect = origRangeRect.apply(this, arguments);
+                        if (typeof adjustRangeFontDomRect === 'function') {
+                          const adjusted = adjustRangeFontDomRect(this, rect);
+                          if (adjusted) return adjusted;
+                        }
+                        return jitterDomRect(rect, false);
                       }, 'getBoundingClientRect');
                     }
                     if (typeof win.Range !== 'undefined' && win.Range.prototype.getClientRects) {
@@ -2825,7 +2864,11 @@ object PrivacyFingerprintShield {
                         const list = origRangeRects.apply(this, arguments);
                         if (!list || !list.length) return list;
                         const out = [];
-                        for (let i = 0; i < list.length; i++) out.push(jitterDomRect(list[i], false));
+                        const canAdj = typeof adjustRangeFontDomRect === 'function';
+                        for (let i = 0; i < list.length; i++) {
+                          const adjusted = canAdj ? adjustRangeFontDomRect(this, list[i]) : null;
+                          out.push(adjusted || jitterDomRect(list[i], false));
+                        }
                         out.item = function(idx) { return out[idx] || null; };
                         return out;
                       }, 'getClientRects');
@@ -2834,13 +2877,62 @@ object PrivacyFingerprintShield {
                     // Mask speechSynthesis voices cleanly matched to IP locale & profile without leaking host regional TTS voices
                     if (typeof win.speechSynthesis !== 'undefined') {
                       try {
+                        const ss = win.speechSynthesis;
                         const fakeVoices = $speechVoicesJs;
                         const getVoicesFn = markNative(function() { return fakeVoices; }, 'getVoices');
-                        const ssProto = Object.getPrototypeOf(win.speechSynthesis);
+                        const ssProto = Object.getPrototypeOf(ss);
                         if (ssProto && 'getVoices' in ssProto) {
                           Object.defineProperty(ssProto, 'getVoices', { value: getVoicesFn, configurable: true });
                         } else {
-                          win.speechSynthesis.getVoices = getVoicesFn;
+                          ss.getVoices = getVoicesFn;
+                        }
+                        let onVoicesHandler = null;
+                        const voicesListeners = [];
+                        const origSsAdd = typeof ss.addEventListener === 'function' ? ss.addEventListener.bind(ss) : null;
+                        const origSsRem = typeof ss.removeEventListener === 'function' ? ss.removeEventListener.bind(ss) : null;
+                        let voicesScheduled = false;
+                        const scheduleVoicesEvt = function() {
+                          if (voicesScheduled) return;
+                          voicesScheduled = true;
+                          setTimeout(function() {
+                            const evt = { type: 'voiceschanged', target: ss, currentTarget: ss };
+                            if (typeof onVoicesHandler === 'function') {
+                              try { onVoicesHandler.call(ss, evt); } catch (_) {}
+                            }
+                            voicesListeners.slice().forEach(function(fn) {
+                              try { fn.call(ss, evt); } catch (_) {}
+                            });
+                          }, 25);
+                        };
+                        try {
+                          Object.defineProperty(ss, 'onvoiceschanged', {
+                            get: function() { return onVoicesHandler; },
+                            set: function(fn) {
+                              onVoicesHandler = typeof fn === 'function' ? fn : null;
+                              if (onVoicesHandler) scheduleVoicesEvt();
+                            },
+                            configurable: true
+                          });
+                        } catch (_) {}
+                        if (origSsAdd) {
+                          ss.addEventListener = markNative(function(type, fn, opts) {
+                            if (type === 'voiceschanged' && typeof fn === 'function') {
+                              voicesListeners.push(fn);
+                              scheduleVoicesEvt();
+                              return;
+                            }
+                            return origSsAdd(type, fn, opts);
+                          }, 'addEventListener');
+                        }
+                        if (origSsRem) {
+                          ss.removeEventListener = markNative(function(type, fn, opts) {
+                            if (type === 'voiceschanged') {
+                              const idx = voicesListeners.indexOf(fn);
+                              if (idx >= 0) voicesListeners.splice(idx, 1);
+                              return;
+                            }
+                            return origSsRem(type, fn, opts);
+                          }, 'removeEventListener');
                         }
                       } catch (_) {}
                     }
@@ -3205,12 +3297,21 @@ $fidelityWindowScript
                     // Advanced Web Worker/OffscreenCanvas isolation, Intl locale sync, Chromium masking & memory
 $advancedWindowScript
 
-                    // Close synchronous about:blank / srcdoc / dynamic iframe fingerprint cross-checks
+                    // Close synchronous about:blank / srcdoc / dynamic iframe / window.open / innerHTML fingerprint cross-checks
                     const shieldIframeWin = function(cw) {
                       if (!cw) return;
                       try {
                         void cw.location.href;
                         applyShieldToWindow(cw);
+                      } catch (_) {}
+                    };
+                    const shieldChildFrames = function(targetWin) {
+                      if (!targetWin) return;
+                      try {
+                        const fl = targetWin.length || 0;
+                        for (let i = 0; i < fl; i++) {
+                          shieldIframeWin(targetWin[i]);
+                        }
                       } catch (_) {}
                     };
                     const shieldSubtreeIframes = function(node) {
@@ -3229,6 +3330,14 @@ $advancedWindowScript
                           shieldIframeWin(frames[i].contentWindow);
                         }
                       } catch (_) {}
+                    };
+                    const shieldNodesList = function(args) {
+                      for (let i = 0; i < args.length; i++) {
+                        if (args[i] && typeof args[i] === 'object') {
+                          shieldSubtreeIframes(args[i]);
+                        }
+                      }
+                      shieldChildFrames(win);
                     };
                     if (win.HTMLIFrameElement && win.HTMLIFrameElement.prototype) {
                       const iframeProto = win.HTMLIFrameElement.prototype;
@@ -3268,6 +3377,7 @@ $advancedWindowScript
                         nodeProto.appendChild = markNative(function(child) {
                           const res = origAppend.apply(this, arguments);
                           shieldSubtreeIframes(child);
+                          shieldChildFrames(win);
                           return res;
                         }, 'appendChild');
                       }
@@ -3276,10 +3386,106 @@ $advancedWindowScript
                         nodeProto.insertBefore = markNative(function(newNode, refNode) {
                           const res = origInsert.apply(this, arguments);
                           shieldSubtreeIframes(newNode);
+                          shieldChildFrames(win);
                           return res;
                         }, 'insertBefore');
                       }
                     }
+                    if (win.Element && win.Element.prototype) {
+                      const elProto = win.Element.prototype;
+                      ['append', 'prepend', 'after', 'before', 'replaceWith', 'replaceChildren'].forEach(function(mName) {
+                        if (typeof elProto[mName] === 'function') {
+                          const origElMut = elProto[mName];
+                          elProto[mName] = markNative(function() {
+                            const res = origElMut.apply(this, arguments);
+                            shieldNodesList(arguments);
+                            return res;
+                          }, mName);
+                        }
+                      });
+                      if (typeof elProto.insertAdjacentElement === 'function') {
+                        const origInsAdjEl = elProto.insertAdjacentElement;
+                        elProto.insertAdjacentElement = markNative(function(pos, elem) {
+                          const res = origInsAdjEl.apply(this, arguments);
+                          shieldSubtreeIframes(elem);
+                          shieldChildFrames(win);
+                          return res;
+                        }, 'insertAdjacentElement');
+                      }
+                      if (typeof elProto.insertAdjacentHTML === 'function') {
+                        const origInsAdjHtml = elProto.insertAdjacentHTML;
+                        elProto.insertAdjacentHTML = markNative(function(pos, html) {
+                          const res = origInsAdjHtml.apply(this, arguments);
+                          shieldSubtreeIframes(this.parentElement || this);
+                          shieldChildFrames(win);
+                          return res;
+                        }, 'insertAdjacentHTML');
+                      }
+                      ['innerHTML', 'outerHTML'].forEach(function(htmlProp) {
+                        try {
+                          const htmlDesc = Object.getOwnPropertyDescriptor(elProto, htmlProp);
+                          if (htmlDesc && typeof htmlDesc.set === 'function') {
+                            const origHtmlSet = htmlDesc.set;
+                            Object.defineProperty(elProto, htmlProp, {
+                              get: htmlDesc.get,
+                              set: markNative(function(val) {
+                                const parent = this.parentElement;
+                                const res = origHtmlSet.call(this, val);
+                                shieldSubtreeIframes(htmlProp === 'outerHTML' ? parent : this);
+                                shieldChildFrames(win);
+                                return res;
+                              }, 'set ' + htmlProp),
+                              enumerable: htmlDesc.enumerable,
+                              configurable: true
+                            });
+                          }
+                        } catch (_) {}
+                      });
+                    }
+                    if (typeof win.ShadowRoot !== 'undefined' && win.ShadowRoot.prototype) {
+                      try {
+                        const srDesc = Object.getOwnPropertyDescriptor(win.ShadowRoot.prototype, 'innerHTML');
+                        if (srDesc && typeof srDesc.set === 'function') {
+                          const origSrSet = srDesc.set;
+                          Object.defineProperty(win.ShadowRoot.prototype, 'innerHTML', {
+                            get: srDesc.get,
+                            set: markNative(function(val) {
+                              const res = origSrSet.call(this, val);
+                              shieldSubtreeIframes(this);
+                              shieldChildFrames(win);
+                              return res;
+                            }, 'set innerHTML'),
+                            enumerable: srDesc.enumerable,
+                            configurable: true
+                          });
+                        }
+                      } catch (_) {}
+                    }
+                    if (win.Document && win.Document.prototype) {
+                      ['write', 'writeln'].forEach(function(wMethod) {
+                        if (typeof win.Document.prototype[wMethod] === 'function') {
+                          const origDocWrite = win.Document.prototype[wMethod];
+                          win.Document.prototype[wMethod] = markNative(function() {
+                            const res = origDocWrite.apply(this, arguments);
+                            try {
+                              const dw = this.defaultView || win;
+                              shieldChildFrames(dw);
+                              if (this.documentElement) shieldSubtreeIframes(this.documentElement);
+                            } catch (_) {}
+                            return res;
+                          }, wMethod);
+                        }
+                      });
+                    }
+                    if (typeof win.open === 'function') {
+                      const origWinOpen = win.open;
+                      win.open = markNative(function() {
+                        const opened = origWinOpen.apply(this, arguments);
+                        shieldIframeWin(opened);
+                        return opened;
+                      }, 'open');
+                    }
+                    shieldChildFrames(win);
                   } catch (_) {}
                 };
 

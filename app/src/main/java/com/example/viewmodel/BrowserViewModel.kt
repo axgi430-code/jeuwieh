@@ -48,6 +48,7 @@ import com.example.data.model.TabSession
 import com.example.data.model.UserAgentType
 import com.example.data.model.defaultSaveColumns
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -133,6 +134,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var lastHandledSignupCycleId = -1L
     private var lastHandledOtpCycleKey = ""
     private val routingMutex = Mutex()
+    private val geoSyncJobs = ConcurrentHashMap<String, Job>()
     private val recentPickedPresetIds = ArrayDeque<String>()
     private val secureRandom = java.security.SecureRandom()
 
@@ -710,6 +712,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             remaining.firstOrNull { it.id == newActiveId }?.let { syncSanitizerHeaderProfileImmediately(it) }
         }
 
+        geoSyncJobs.remove(browserId)?.cancel()
         tunnelManagers.remove(browserId)?.stopTunnel()
         _tunnelStatesByBrowser.update { it - browserId }
         _proxyStatesByBrowser.update { it - browserId }
@@ -734,11 +737,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val browser = currentBrowser() ?: return
         val normalized = if (initialUrl.isBlank()) "" else UrlUtils.normalizeInputToUrl(initialUrl)
         val tabId = UUID.randomUUID().toString()
+        val tabTitle = if (normalized.isBlank()) "Home" else UrlUtils.extractHost(normalized).ifBlank { normalized }
+        val needsGeoWait = normalized.isNotBlank() &&
+            (webViewStore.getTimezoneForBrowser(browser.id).isBlank() || geoSyncJobs[browser.id]?.isActive == true)
         val newTab = TabSession(
             id = tabId,
             url = normalized,
-            title = if (normalized.isBlank()) "Home" else UrlUtils.extractHost(normalized).ifBlank { normalized },
-            loadRequestId = if (normalized.isNotBlank()) System.nanoTime() else 0L
+            title = tabTitle,
+            isLoading = needsGeoWait,
+            progress = if (needsGeoWait) 10 else 0,
+            loadRequestId = if (normalized.isNotBlank() && !needsGeoWait) System.nanoTime() else 0L
         )
         val newTabs = browser.tabs + newTab
         val newIndex = newTabs.lastIndex
@@ -758,6 +766,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             )
             repository.updateActiveTabIndex(browser.id, newIndex)
+            if (needsGeoWait) {
+                awaitOrRunGeoSyncForBrowser(browser)
+                updateTabInState(browser.id, tabId) {
+                    if (it.url == normalized && it.loadRequestId == 0L) {
+                        it.copy(loadRequestId = System.nanoTime())
+                    } else {
+                        it
+                    }
+                }
+            }
         }
     }
 
@@ -855,17 +873,25 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (normalized.isBlank()) return
 
         val title = UrlUtils.extractHost(normalized).ifBlank { normalized }
+        val needsGeoWait = webViewStore.getTimezoneForBrowser(browser.id).isBlank() ||
+            geoSyncJobs[browser.id]?.isActive == true
         updateTabInState(browser.id, tab.id) {
             it.copy(
                 url = normalized,
                 title = title,
                 isLoading = true,
                 progress = 10,
-                loadRequestId = System.nanoTime()
+                loadRequestId = if (needsGeoWait) it.loadRequestId else System.nanoTime()
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
             repository.updateTabUrlAndTitle(tab.id, normalized, title)
+            if (needsGeoWait) {
+                awaitOrRunGeoSyncForBrowser(browser)
+                updateTabInState(browser.id, tab.id) {
+                    it.copy(loadRequestId = System.nanoTime())
+                }
+            }
         }
     }
 
@@ -1570,11 +1596,39 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private suspend fun awaitOrRunGeoSyncForBrowser(browser: BrowserSession, timeoutMs: Long = 1500L) {
+        val inFlight = geoSyncJobs[browser.id]
+        if (inFlight != null && inFlight.isActive) {
+            withTimeoutOrNull(timeoutMs) { inFlight.join() }
+            return
+        }
+        if (webViewStore.getTimezoneForBrowser(browser.id).isNotBlank()) return
+        val tState = _tunnelStatesByBrowser.value[browser.id]
+        if (tState is TunnelState.Connected) return
+        withTimeoutOrNull(timeoutMs) {
+            if (browser.proxyEnabled && browser.isProxyConfigured) {
+                val creds = if (browser.proxyHasCredentials) secureProxyStore.loadCredentials(browser.id) else null
+                syncProxyTimezoneNow(
+                    browser.id,
+                    browser.proxyHost,
+                    browser.proxyPort,
+                    creds?.username.orEmpty(),
+                    creds?.password.orEmpty(),
+                    parseTunnelProtocol(browser.proxyProtocol),
+                    reloadIfGeoChanged = false
+                )
+            } else {
+                syncDirectTimezoneNow(browser.id, reloadIfGeoChanged = false)
+            }
+        }
+    }
+
     private fun syncDirectTimezoneAsync(browserId: String) {
         val beforeTz = webViewStore.getTimezoneForBrowser(browserId)
         val beforeCountry = webViewStore.getIpGeoForBrowser(browserId)?.countryCode.orEmpty()
         applyNetworkGeoToBrowser(browserId, "", null, reloadIfGeoChanged = false)
-        viewModelScope.launch(Dispatchers.IO) {
+        geoSyncJobs[browserId]?.cancel()
+        geoSyncJobs[browserId] = viewModelScope.launch(Dispatchers.IO) {
             syncDirectTimezoneNow(browserId, reloadIfGeoChanged = true, beforeTz = beforeTz, beforeCountry = beforeCountry)
         }
     }
@@ -1625,7 +1679,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val beforeTz = webViewStore.getTimezoneForBrowser(browserId)
         val beforeCountry = webViewStore.getIpGeoForBrowser(browserId)?.countryCode.orEmpty()
         applyNetworkGeoToBrowser(browserId, "", null, reloadIfGeoChanged = false)
-        viewModelScope.launch(Dispatchers.IO) {
+        geoSyncJobs[browserId]?.cancel()
+        geoSyncJobs[browserId] = viewModelScope.launch(Dispatchers.IO) {
             syncProxyTimezoneNow(
                 browserId = browserId,
                 host = host,
@@ -2213,7 +2268,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 markProxyActive = tState !is TunnelState.Connected,
                 silent = silent,
                 onApplied = onApplied,
-                onError = onError
+                onError = onError,
+                protocol = dlProto
             )
         } else {
             webViewStore.setDownloadProxyConfig(browserId, null)
@@ -2303,7 +2359,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         markProxyActive: Boolean,
         silent: Boolean,
         onApplied: (() -> Unit)? = null,
-        onError: ((String) -> Unit)? = null
+        onError: ((String) -> Unit)? = null,
+        protocol: TunnelProtocol = TunnelProtocol.HTTP
     ) {
         if (!ProxyManager.isSupported()) {
             setBrowserProxyState(browserId, ProxyState.Unsupported)
@@ -2334,7 +2391,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
                 _events.tryEmit(BrowserActionEvent.Message(reason, isError = true))
                 onError?.invoke(reason)
-            }
+            },
+            protocol = protocol
         )
     }
 
@@ -2385,6 +2443,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        geoSyncJobs.values.forEach { it.cancel() }
+        geoSyncJobs.clear()
         localHeaderSanitizerProxy.stop()
         utlsEngineManager.stopSyncOnDestroy()
         tunnelManagers.values.forEach { it.stopTunnel() }

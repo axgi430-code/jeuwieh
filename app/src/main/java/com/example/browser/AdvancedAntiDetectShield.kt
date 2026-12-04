@@ -334,14 +334,13 @@ object AdvancedAntiDetectShield {
                       wDef(wNavProto, 'cpuPerformance', () => ${spec.cpuPerformanceTier});
                     }
                     wDef(wNavProto, 'connection', () => ({
-                      type: '${if (spec.canvasPixelSeed % 3 == 0) "wifi" else "cellular"}',
+                      ${if (spec.isMobile) "type: '${if (spec.canvasPixelSeed % 3 == 0) "wifi" else "cellular"}'," else ""}
                       effectiveType: '4g',
                       rtt: ${spec.netRttMs},
                       downlink: $downlinkStr,
                       downlinkMax: 100,
                       saveData: false,
-                      onchange: null,
-                      ontypechange: null
+                      onchange: null${if (spec.isMobile) ",\n                      ontypechange: null" else ""}
                     }));
                     const wBrands = [
                       { brand: 'Chromium', version: '$chMajorEsc' },
@@ -385,6 +384,42 @@ object AdvancedAntiDetectShield {
                     };
                     wDef(wNavProto, 'userAgentData', () => wUaData);
                   }
+                }
+
+                // Worker Storage quota / persisted isolation matching Window
+                if (workerSelf.navigator && workerSelf.navigator.storage) {
+                  try {
+                    const WP = workerSelf.Promise || Promise;
+                    const wRomBytes = ${spec.romGb} * 1073741824;
+                    const wQuotaBytes = Math.round(wRomBytes * 0.72);
+                    const wUsagePct = 0.018 + ((${spec.canvasPixelSeed} % 79) / 1000.0);
+                    const wUsageBytes = Math.round(wRomBytes * wUsagePct);
+                    const wIdbRatio = 0.25 + ((${spec.canvasDeltaR} % 30) / 100.0);
+                    const wEstimateFn = wMarkNative(function() {
+                      return WP.resolve({
+                        quota: wQuotaBytes,
+                        usage: wUsageBytes,
+                        usageDetails: {
+                          indexedDB: Math.round(wUsageBytes * wIdbRatio),
+                          caches: Math.round(wUsageBytes * (1.0 - wIdbRatio))
+                        }
+                      });
+                    }, 'estimate');
+                    const wFalsePromiseFn = function(nm) {
+                      return wMarkNative(function() { return WP.resolve(false); }, nm);
+                    };
+                    const wStorageProto = (typeof workerSelf.StorageManager !== 'undefined' && workerSelf.StorageManager.prototype)
+                      ? workerSelf.StorageManager.prototype
+                      : Object.getPrototypeOf(workerSelf.navigator.storage);
+                    [wStorageProto, workerSelf.navigator.storage].forEach(function(stObj) {
+                      if (!stObj) return;
+                      try {
+                        if ('estimate' in stObj) stObj.estimate = wEstimateFn;
+                        if ('persisted' in stObj) stObj.persisted = wFalsePromiseFn('persisted');
+                        if ('persist' in stObj) stObj.persist = wFalsePromiseFn('persist');
+                      } catch (_) {}
+                    });
+                  } catch (_) {}
                 }
 
                 // Worker Intl locale & timezone synchronization (including empty [] array guard)
@@ -1097,7 +1132,7 @@ object AdvancedAntiDetectShield {
                 const baseDl = ${String.format(Locale.US, "%.2f", spec.netDownlinkMbps)};
                 const connTypeStr = '${if (spec.canvasPixelSeed % 3 == 0) "wifi" else "cellular"}';
                 const liveConn = {
-                  type: connTypeStr,
+                  ${if (spec.isMobile) "type: connTypeStr," else ""}
                   effectiveType: '4g',
                   get rtt() {
                     const bucket = Math.floor((Date.now() - sessionEpochMs) / 22000);
@@ -1114,7 +1149,7 @@ object AdvancedAntiDetectShield {
                   downlinkMax: 100,
                   saveData: false,
                   onchange: null,
-                  ontypechange: null,
+                  ${if (spec.isMobile) "ontypechange: null," else ""}
                   addEventListener: markNative(function() {}, 'addEventListener'),
                   removeEventListener: markNative(function() {}, 'removeEventListener')
                 };
@@ -1210,6 +1245,26 @@ object AdvancedAntiDetectShield {
                     });
                   }
                 });
+              } catch (_) {}
+            }
+            if (typeof win.PerformanceResourceTiming !== 'undefined' && win.PerformanceResourceTiming.prototype) {
+              try {
+                const nhDesc = Object.getOwnPropertyDescriptor(win.PerformanceResourceTiming.prototype, 'nextHopProtocol');
+                if (nhDesc && typeof nhDesc.get === 'function') {
+                  const origNhGet = nhDesc.get;
+                  Object.defineProperty(win.PerformanceResourceTiming.prototype, 'nextHopProtocol', {
+                    get: markNative(function() {
+                      const v = origNhGet.call(this);
+                      const nm = this && this.name ? String(this.name) : '';
+                      if (nm.indexOf('https://') === 0 && (v === 'http/1.1' || !v)) {
+                        return 'h2';
+                      }
+                      return v;
+                    }, 'get nextHopProtocol'),
+                    enumerable: nhDesc.enumerable,
+                    configurable: true
+                  });
+                }
               } catch (_) {}
             }
             if (typeof win.Screen !== 'undefined' && win.Screen.prototype && 'isExtended' in win.Screen.prototype) {

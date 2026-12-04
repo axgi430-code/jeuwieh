@@ -716,6 +716,8 @@ class FreeTunnelManager(
                             connectTimeout = 4200
                             readTimeout = 4200
                             requestMethod = "GET"
+                            setRequestProperty("User-Agent", SAFE_HTTP_USER_AGENT)
+                            setRequestProperty("Accept", "text/plain,*/*")
                         }
                         conn.inputStream.bufferedReader().use { reader ->
                             val text = reader.readText()
@@ -894,6 +896,8 @@ class FreeTunnelManager(
             connectTimeout = 2800
             readTimeout = 2800
             requestMethod = "GET"
+            setRequestProperty("User-Agent", SAFE_HTTP_USER_AGENT)
+            setRequestProperty("Accept", "application/json")
         }
         conn.inputStream.bufferedReader().use { reader ->
             parseGeoIpApiJson(JSONObject(reader.readText()))
@@ -1117,6 +1121,8 @@ class FreeTunnelManager(
             connectTimeout = 2100
             readTimeout = 2100
             requestMethod = "GET"
+            setRequestProperty("User-Agent", SAFE_HTTP_USER_AGENT)
+            setRequestProperty("Accept", "application/json")
         }
         conn.inputStream.bufferedReader().use { reader ->
             parseGeoIpApiJson(JSONObject(reader.readText()))
@@ -1128,6 +1134,8 @@ class FreeTunnelManager(
             connectTimeout = 2100
             readTimeout = 2100
             requestMethod = "GET"
+            setRequestProperty("User-Agent", SAFE_HTTP_USER_AGENT)
+            setRequestProperty("Accept", "application/json")
         }
         conn.inputStream.bufferedReader().use { reader ->
             parseGeoWhoisJson(JSONObject(reader.readText()))
@@ -1139,6 +1147,8 @@ class FreeTunnelManager(
             connectTimeout = 2100
             readTimeout = 2100
             requestMethod = "GET"
+            setRequestProperty("User-Agent", SAFE_HTTP_USER_AGENT)
+            setRequestProperty("Accept", "application/json")
         }
         conn.inputStream.bufferedReader().use { reader ->
             parseGeoFreeIpApiJson(JSONObject(reader.readText()))
@@ -1233,6 +1243,8 @@ class FreeTunnelManager(
     }
 
     companion object {
+        private const val SAFE_HTTP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
         private const val PREFS_NAME = "blast_free_tunnel_prefs"
         private const val KEY_CUSTOM_POOL = "custom_proxy_pool"
         private const val KEY_USED_HOSTS = "recent_used_hosts"
